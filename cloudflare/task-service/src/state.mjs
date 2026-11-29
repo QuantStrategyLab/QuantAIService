@@ -3,12 +3,13 @@ import {imageMaterials} from './image-materials.mjs';
 import {workerContext} from './projects.mjs';
 import {callbackURL,signingKey,signedHeaders} from './webhooks.mjs';
 import {callbackHost,classifyDelivery,emitEventLog,shortSubscriptionId} from './delivery-log.mjs';
-import {apiConfiguration,apiModelCandidates,executeAPI,selectAPIModel} from './api.mjs';
+import {executeAPI} from './api.mjs';
 import {CompletionWebhooks} from './completion-webhooks.mjs';
-import {usesEventSubscription,validateAgentTrigger,wakeAgent} from './agent-adapters.mjs';
+import {eventSubscriptionProviders,usesEventSubscription,wakeAgent} from './agent-adapters.mjs';
+import {resolveTaskSubmission} from './task-admission.mjs';
 import {outputValid} from './validation.mjs';
-import {serialize,valueOf,objectNode,nodeFrom,parseJson,replaceFields} from './canonical.mjs';
-import {admittedProviders,configuredProviderMode,decideRoute,EVENT_AGENTS,providerReadiness,validateRoutingConfig} from './routing.mjs';
+import {serialize,valueOf,objectNode,nodeFrom} from './canonical.mjs';
+import {admittedProviders,configuredProviderMode,EVENT_AGENTS,validateRoutingConfig} from './routing.mjs';
 import { DurableObject } from "cloudflare:workers";
 
 // M1 is a storage capability, not an HTTP API or an authentication layer.
@@ -163,14 +164,9 @@ export class TaskStore extends DurableObject {
     return policy;
   }
 
-  #providerReady(name, owner, hasDotSubscription, hasMuseSubscription) {
-    const configured = {...(this.env.AGENT_PROVIDERS ?? {}), ...(this.env.API_PROVIDERS ?? {})};
-    return providerReadiness(name, {
-      env: this.env,
-      configuredProviders: configured,
-      hasDotSubscription: name === 'dot' ? hasDotSubscription : false,
-      hasMuseSubscription: name === 'muse' ? hasMuseSubscription : false,
-    });
+  #eventProviders() {
+    const configured = eventSubscriptionProviders(this.env);
+    return configured.length ? configured : [...EVENT_AGENTS];
   }
 
   #row(owner, taskId) {
@@ -235,79 +231,19 @@ export class TaskStore extends DurableObject {
     const activeCount = this.#activeTaskCount(owner, now());
     if (activeCount >= policy.max_active) conflict("project active task quota exhausted");
     const timeout = Object.hasOwn(request, "timeout_seconds") ? request.timeout_seconds : policy.max_timeout_seconds;
-    let provider;
-    let body = canonicalRequest;
-    if (usesRouting) {
-      const configured = {...(this.env.AGENT_PROVIDERS ?? {}), ...(this.env.API_PROVIDERS ?? {})};
-      const mayUseAgent = !Object.hasOwn(request, "mode") || request.mode === "agent" || request.mode === "auto";
-      const hasDotSubscription = mayUseAgent && usesEventSubscription(this.env, 'dot') && await this.#liveSubscription(owner, 'dot');
-      const hasMuseSubscription = mayUseAgent && usesEventSubscription(this.env, 'muse') && await this.#liveSubscription(owner, 'muse');
-      let decision;
-      try {
-        decision = decideRoute(policy.routing, request, {
-          project: owner,
-          providerMode: (name) => configuredProviderMode(configured[name]),
-          providerReady: (name) => this.#providerReady(name, owner, hasDotSubscription, hasMuseSubscription),
-          entryReady: (name, entry, tier, effectiveMode) => {
-            if (effectiveMode === 'api') {
-              try {
-                const candidates = apiModelCandidates(this.env, name, request, {model: entry.model, tier}, policy.models[name]);
-                const config = apiConfiguration(this.env, name, {...request, mode: effectiveMode, model: candidates[0], complexity: tier});
-                return [true, 'ready', config.model];
-              } catch {
-                return [false, 'api_model_mismatch'];
-              }
-            }
-            if (effectiveMode === 'agent' && !usesEventSubscription(this.env, name)) {
-              try {
-                validateAgentTrigger(this.env, name);
-                return [true, 'ready'];
-              } catch {
-                return [false, 'native_not_executable'];
-              }
-            }
-            return [true, 'ready'];
-          },
-        });
-        if (decision.mode === 'api') {
-          decision.model = await selectAPIModel(this.env, decision.provider, request, decision, policy.models[decision.provider]);
-        }
-      } catch (e) {
-        if (e.name === "RoutingError" && e.message === "no ready provider for scenario") denied(e.message);
-        denied("execution mode is unavailable");
-      }
-      request = {...request, mode: decision.mode, model: decision.model, complexity: decision.tier, reasoning_effort: decision.reasoning_effort};
-      provider = decision.provider;
-      body = serialize(replaceFields(parseJson(canonicalRequest), {
-        mode: nodeFrom(decision.mode), model: nodeFrom(decision.model), complexity: nodeFrom(decision.tier),
-        reasoning_effort: nodeFrom(decision.reasoning_effort),
-      }));
-    } else {
-      if (["scenario", "complexity", "reasoning_effort"].some((name) => Object.hasOwn(request, name))) {
-        invalid("scenario routing fields require project routing configuration");
-      }
-      if (typeof request.model !== "string") invalid("mode and model must be strings");
-      const profile = Object.hasOwn(request, "profile") ? request.profile : "default";
-      if (typeof profile !== "string" || !profile || Array.from(profile).length > 100 || profile.includes(":")) {
-        invalid("profile must be a nonempty configured profile name");
-      }
-      const route = profile === "default" ? request.mode : `${request.mode}:${profile}`;
-      provider = policy.providers[route];
-    }
-    if (!["agent","api"].includes(request.mode) || !provider) denied("execution mode is unavailable");
-    if (request.mode === "api") {
-      try { apiConfiguration(this.env,provider,request); } catch { denied("execution mode is unavailable"); }
-    }
-    if (request.mode === 'agent') {
-      if (usesEventSubscription(this.env, provider)) {
-        const item = this.env.AGENT_PROVIDERS?.[provider];
-        const expectedType = provider === 'dot' ? 'dot_events' : 'muse';
-        if (!item || item.type !== expectedType || item.enabled !== true) denied('execution mode is unavailable');
-      } else {
-        try { validateAgentTrigger(this.env, provider); } catch { denied('execution mode is unavailable'); }
-      }
-    }
-    if (!policy.models[provider]?.includes(request.model)) denied("model is not admitted");
+    const resolved = await resolveTaskSubmission({
+      env: this.env,
+      owner,
+      policy,
+      request,
+      canonicalRequest,
+      usesRouting,
+      isSubscribed: (candidate) => this.#liveSubscription(owner, candidate),
+      denied,
+      invalid,
+    });
+    const {provider, body} = resolved;
+    request = resolved.request;
     if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > policy.max_timeout_seconds) invalid("timeout_seconds exceeds project policy");
     if (!Array.isArray(Object.hasOwn(request, "materials") ? request.materials : [])) invalid("materials must be an array");
     if (Object.hasOwn(request, "issue")) denied("App comments are not configured");
@@ -852,12 +788,14 @@ export class TaskStore extends DurableObject {
 
   #nextAlarmAt(minDelayMs = 10) {
     const hasImmediateTask = this.sql.exec("SELECT 1 FROM tasks WHERE status IN ('queued','submitting','cancel_requested') LIMIT 1").toArray().length > 0;
+    const eventProviders = this.#eventProviders();
+    const placeholders = eventProviders.map(() => '?').join(',');
     const hasPendingEvent = this.sql.exec(`SELECT 1 FROM events e JOIN tasks t ON t.id=e.task_id
       LEFT JOIN native_notifications n ON n.seq=e.seq
       WHERE e.status IN ('message','cancel_requested') AND t.status IN ('running','cancel_requested')
-        AND ((t.provider NOT IN ('dot','muse') AND json_extract(t.request,'$.mode')='agent' AND n.seq IS NULL)
-          OR (t.provider IN ('dot','muse') AND COALESCE(e.fanout_noted,0)=0 AND COALESCE(json_extract(t.handle,'$.acceptance'),'')<>'poll_pending'))
-      LIMIT 1`).toArray().length > 0;
+        AND ((t.provider NOT IN (${placeholders}) AND json_extract(t.request,'$.mode')='agent' AND n.seq IS NULL)
+          OR (t.provider IN (${placeholders}) AND COALESCE(e.fanout_noted,0)=0 AND COALESCE(json_extract(t.handle,'$.acceptance'),'')<>'poll_pending'))
+      LIMIT 1`, ...eventProviders, ...eventProviders).toArray().length > 0;
     if (hasImmediateTask || hasPendingEvent) return Date.now() + minDelayMs;
     const delivery = this.sql.exec("SELECT MIN(next_attempt) AS n FROM event_deliveries WHERE status='pending'").one().n;
     const completion = this.completions.nextAttempt();

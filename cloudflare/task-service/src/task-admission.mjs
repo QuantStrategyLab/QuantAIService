@@ -1,0 +1,122 @@
+// Route resolution and execution-mode admission for submitted tasks.
+import {apiConfiguration, apiModelCandidates, selectAPIModel} from './api.mjs';
+import {
+  eventSubscriptionProviders,
+  supportsEventSubscriptionType,
+  usesEventSubscription,
+  validateAgentTrigger,
+} from './agent-adapters.mjs';
+import {nodeFrom, parseJson, replaceFields, serialize} from './canonical.mjs';
+import {configuredProviderMode, decideRoute, providerReadiness} from './routing.mjs';
+
+export async function resolveTaskSubmission({
+  env,
+  owner,
+  policy,
+  request,
+  canonicalRequest,
+  usesRouting,
+  isSubscribed,
+  denied,
+  invalid,
+}) {
+  let provider;
+  let resolvedRequest = request;
+  let body = canonicalRequest;
+
+  if (usesRouting) {
+    const configured = {...(env.AGENT_PROVIDERS ?? {}), ...(env.API_PROVIDERS ?? {})};
+    const mayUseAgent = !Object.hasOwn(request, 'mode') || request.mode === 'agent' || request.mode === 'auto';
+    const activeSubscriptions = new Set();
+    if (mayUseAgent) {
+      for (const candidate of eventSubscriptionProviders(env)) {
+        if (await isSubscribed(candidate)) activeSubscriptions.add(candidate);
+      }
+    }
+    let decision;
+    try {
+      decision = decideRoute(policy.routing, request, {
+        project: owner,
+        providerMode: (name) => configuredProviderMode(configured[name]),
+        providerReady: (name) => providerReadiness(name, {env, configuredProviders: configured, activeSubscriptions}),
+        entryReady: (name, entry, tier, effectiveMode) => {
+          if (effectiveMode === 'api') {
+            try {
+              const candidates = apiModelCandidates(env, name, request, {model: entry.model, tier}, policy.models[name]);
+              const config = apiConfiguration(env, name, {...request, mode: effectiveMode, model: candidates[0], complexity: tier});
+              return [true, 'ready', config.model];
+            } catch {
+              return [false, 'api_model_mismatch'];
+            }
+          }
+          if (effectiveMode === 'agent' && !usesEventSubscription(env, name)) {
+            try {
+              validateAgentTrigger(env, name);
+              return [true, 'ready'];
+            } catch {
+              return [false, 'native_not_executable'];
+            }
+          }
+          return [true, 'ready'];
+        },
+      });
+      if (decision.mode === 'api') {
+        decision.model = await selectAPIModel(env, decision.provider, request, decision, policy.models[decision.provider]);
+      }
+    } catch (e) {
+      if (e.name === 'RoutingError' && e.message === 'no ready provider for scenario') denied(e.message);
+      denied('execution mode is unavailable');
+    }
+    resolvedRequest = {
+      ...request,
+      mode: decision.mode,
+      model: decision.model,
+      complexity: decision.tier,
+      reasoning_effort: decision.reasoning_effort,
+    };
+    provider = decision.provider;
+    body = serialize(replaceFields(parseJson(canonicalRequest), {
+      mode: nodeFrom(decision.mode),
+      model: nodeFrom(decision.model),
+      complexity: nodeFrom(decision.tier),
+      reasoning_effort: nodeFrom(decision.reasoning_effort),
+    }));
+  } else {
+    if (['scenario', 'complexity', 'reasoning_effort'].some((name) => Object.hasOwn(request, name))) {
+      invalid('scenario routing fields require project routing configuration');
+    }
+    if (typeof request.model !== 'string') invalid('mode and model must be strings');
+    const profile = Object.hasOwn(request, 'profile') ? request.profile : 'default';
+    if (typeof profile !== 'string' || !profile || Array.from(profile).length > 100 || profile.includes(':')) {
+      invalid('profile must be a nonempty configured profile name');
+    }
+    const route = profile === 'default' ? request.mode : `${request.mode}:${profile}`;
+    provider = policy.providers[route];
+  }
+
+  if (!['agent', 'api'].includes(resolvedRequest.mode) || !provider) denied('execution mode is unavailable');
+  if (resolvedRequest.mode === 'api') {
+    try {
+      apiConfiguration(env, provider, resolvedRequest);
+    } catch {
+      denied('execution mode is unavailable');
+    }
+  }
+  if (resolvedRequest.mode === 'agent') {
+    if (usesEventSubscription(env, provider)) {
+      const item = env.AGENT_PROVIDERS?.[provider];
+      if (!item || !supportsEventSubscriptionType(item.type) || item.enabled !== true) {
+        denied('execution mode is unavailable');
+      }
+    } else {
+      try {
+        validateAgentTrigger(env, provider);
+      } catch {
+        denied('execution mode is unavailable');
+      }
+    }
+  }
+  if (!policy.models[provider]?.includes(resolvedRequest.model)) denied('model is not admitted');
+
+  return {provider, request: resolvedRequest, body};
+}

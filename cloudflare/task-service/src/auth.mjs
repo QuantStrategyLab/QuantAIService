@@ -7,6 +7,8 @@ import {
   insufficientScope,
 } from '@cloudflare/workers-oauth-provider';
 import {githubWorkloadToken, authenticateGitHubWorkload, workloadOperation} from './workload.mjs';
+import {usesEventSubscription} from './agent-adapters.mjs';
+import {EVENT_AGENTS} from './routing.mjs';
 
 // Names come from existing server-controlled grants. Never rename an admitted alias.
 const validProvider = (value) => value===null || typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value);
@@ -143,7 +145,7 @@ export function createAuthApplication(config, { taskHandler } = {}) {
     // Obtain the stable grant identity from the provider, never tool arguments.
     // Dot and Muse both wake through event subscriptions and need a durable grant id.
     let grantId;
-    if (provider === 'dot' || provider === 'muse') {
+    if (provider && (EVENT_AGENTS.has(provider) || usesEventSubscription(env, provider))) {
       let token;
       try { token = await authorizationServer.getOAuthApi(env).unwrapToken(ctx.auth.token); }
       catch { return deny('grant_unavailable'); }
