@@ -12,14 +12,75 @@ const rejected = (message = 'agent trigger rejected') => {
 const hasTriggerURL = (item) => typeof item?.url === 'string' && item.url.length > 0;
 const EVENT_SLOTS = new Set(['dot', 'muse']);
 
+const AGENT_ADAPTERS = Object.freeze(Object.assign(Object.create(null), {
+  dot_events: {
+    supportsEventSubscription: true,
+    deliveryMode: (name) => (EVENT_SLOTS.has(name) ? 'mcp_events' : 'unavailable'),
+    readiness: (_name, item, {hasLiveSubscription}) =>
+      (item.enabled !== true ? [false, 'disabled'] : (hasLiveSubscription ? [true, 'ready'] : [false, 'no_subscription'])),
+  },
+  muse: {
+    supportsEventSubscription: true,
+    deliveryMode: (name, item) => (hasTriggerURL(item) ? 'webhook_trigger' : (EVENT_SLOTS.has(name) ? 'mcp_events' : 'unavailable')),
+    readiness: (_name, item, {env, hasLiveSubscription}) => {
+      if (item.enabled !== true) return [false, 'disabled'];
+      if (hasTriggerURL(item)) {
+        if (typeof item.key_env !== 'string' || !ENV_KEY.test(item.key_env) || !env[item.key_env]) {
+          return [false, 'missing_credential'];
+        }
+        try {
+          callbackURL(item.url);
+        } catch {
+          return [false, 'invalid_trigger'];
+        }
+        return [true, 'ready'];
+      }
+      return hasLiveSubscription ? [true, 'ready'] : [false, 'no_subscription'];
+    },
+    acceptance: 'webhook_triggered',
+  },
+  grok_webhook: {
+    supportsEventSubscription: false,
+    deliveryMode: () => 'webhook_trigger',
+    readiness: (name, item, {env}) => {
+      if (item.enabled !== true) return [false, 'disabled'];
+      if (name === 'grokbot' && !env.AI_SERVICE_GROK_READY) return [false, 'grok_not_ready'];
+      if (typeof item.key_env !== 'string' || !env[item.key_env]) return [false, 'missing_credential'];
+      return [true, 'ready'];
+    },
+    acceptance: 'routine_started',
+  },
+  claude_routine: {
+    supportsEventSubscription: false,
+    deliveryMode: () => 'claude_routine',
+    readiness: (_name, item, {env}) => {
+      if (item.enabled !== true) return [false, 'disabled'];
+      if (typeof item.key_env !== 'string' || !env[item.key_env]) return [false, 'missing_credential'];
+      return [true, 'ready'];
+    },
+    acceptance: 'routine_started',
+  },
+  claudeduet: {
+    supportsEventSubscription: false,
+    deliveryMode: () => 'unavailable',
+    readiness: () => [false, 'unavailable'],
+  },
+}));
+
+export function supportsEventSubscriptionType(type) {
+  return Boolean(AGENT_ADAPTERS[type]?.supportsEventSubscription);
+}
+
+export function eventSubscriptionProviders(env) {
+  const configured = env?.AGENT_PROVIDERS ?? {};
+  return Object.keys(configured).filter((name) => agentDeliveryMode(env, name) === 'mcp_events');
+}
+
 export function agentDeliveryMode(env, name) {
   const item = env?.AGENT_PROVIDERS?.[name];
   if (!item || typeof item !== 'object') return 'unavailable';
-  if (item.type === 'dot_events') return EVENT_SLOTS.has(name) ? 'mcp_events' : 'unavailable';
-  if (item.type === 'muse') return hasTriggerURL(item) ? 'webhook_trigger' : (EVENT_SLOTS.has(name) ? 'mcp_events' : 'unavailable');
-  if (item.type === 'grok_webhook') return 'webhook_trigger';
-  if (item.type === 'claude_routine') return 'claude_routine';
-  return 'unavailable';
+  const adapter = AGENT_ADAPTERS[item.type];
+  return adapter ? adapter.deliveryMode(name, item) : 'unavailable';
 }
 
 export function usesEventSubscription(env, name) {
@@ -55,34 +116,9 @@ export function validateAgentTrigger(env, name) {
 
 export function agentReadiness(name, item, {env = {}, hasLiveSubscription = false} = {}) {
   if (!item || typeof item !== 'object') return [false, 'not_configured'];
-  const kind = item.type;
-  if (kind === 'claudeduet') return [false, 'unavailable'];
-  if (kind === 'dot_events') {
-    if (item.enabled !== true) return [false, 'disabled'];
-    return hasLiveSubscription ? [true, 'ready'] : [false, 'no_subscription'];
-  }
-  if (kind === 'muse') {
-    if (item.enabled !== true) return [false, 'disabled'];
-    if (hasTriggerURL(item)) {
-      if (typeof item.key_env !== 'string' || !ENV_KEY.test(item.key_env) || !env[item.key_env]) {
-        return [false, 'missing_credential'];
-      }
-      try {
-        callbackURL(item.url);
-      } catch {
-        return [false, 'invalid_trigger'];
-      }
-      return [true, 'ready'];
-    }
-    return hasLiveSubscription ? [true, 'ready'] : [false, 'no_subscription'];
-  }
-  if (kind === 'grok_webhook' || kind === 'claude_routine') {
-    if (item.enabled !== true) return [false, 'disabled'];
-    if (name === 'grokbot' && !env.AI_SERVICE_GROK_READY) return [false, 'grok_not_ready'];
-    if (typeof item.key_env !== 'string' || !env[item.key_env]) return [false, 'missing_credential'];
-    return [true, 'ready'];
-  }
-  return [false, 'unsupported'];
+  const adapter = AGENT_ADAPTERS[item.type];
+  if (!adapter) return [false, 'unsupported'];
+  return adapter.readiness(name, item, {env, hasLiveSubscription});
 }
 
 function buildWakeRequest(config, envelope) {
@@ -91,7 +127,7 @@ function buildWakeRequest(config, envelope) {
     headers['anthropic-version'] = '2026-10-21';
     return {headers, body: JSON.stringify({text: JSON.stringify(envelope)}), acceptance: 'routine_started'};
   }
-  const acceptance = config.type === 'muse' ? 'webhook_triggered' : 'routine_started';
+  const acceptance = AGENT_ADAPTERS[config.type]?.acceptance ?? 'routine_started';
   return {headers, body: JSON.stringify(envelope), acceptance};
 }
 

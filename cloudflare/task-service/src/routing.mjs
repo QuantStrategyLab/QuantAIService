@@ -260,12 +260,18 @@ export function decideRoute(routing,request,{project,providerReady,providerMode,
 // Named agents that may register MCP event subscriptions (Dot always; Muse when not using webhook_trigger).
 export const EVENT_AGENTS=new Set(['dot','muse']);
 
-export function providerReadiness(name,{env={},configuredProviders={},hasDotSubscription=false,hasMuseSubscription=false}={}){
+export function providerReadiness(name,{env={},configuredProviders={},activeSubscriptions=null,hasDotSubscription=false,hasMuseSubscription=false}={}){
   const item=configuredProviders[name];
   if(!item)return [false,'not_configured'];
   const kind=item.type;
   if(AGENT_PROVIDER_TYPES.has(kind)){
-    const hasLiveSubscription=kind==='dot_events'?hasDotSubscription:kind==='muse'?hasMuseSubscription:false;
+    const hasLiveSubscription=activeSubscriptions!==null
+      ?(activeSubscriptions instanceof Set
+        ?activeSubscriptions.has(name)
+        :activeSubscriptions instanceof Map
+          ?Boolean(activeSubscriptions.get(name))
+          :Object.hasOwn(activeSubscriptions,name)&&Boolean(activeSubscriptions[name]))
+      :(kind==='dot_events'?hasDotSubscription:kind==='muse'?hasMuseSubscription:false);
     return agentReadiness(name,item,{env,hasLiveSubscription});
   }
   if(['gemini_api','openai_api','anthropic_api'].includes(kind)){
