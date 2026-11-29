@@ -266,7 +266,11 @@ export function providerReadiness(name,{env={},configuredProviders={},activeSubs
   const kind=item.type;
   if(AGENT_PROVIDER_TYPES.has(kind)){
     const hasLiveSubscription=activeSubscriptions!==null
-      ?(activeSubscriptions instanceof Set?activeSubscriptions.has(name):Boolean(activeSubscriptions[name]))
+      ?(activeSubscriptions instanceof Set
+        ?activeSubscriptions.has(name)
+        :activeSubscriptions instanceof Map
+          ?Boolean(activeSubscriptions.get(name))
+          :Object.hasOwn(activeSubscriptions,name)&&Boolean(activeSubscriptions[name]))
       :(kind==='dot_events'?hasDotSubscription:kind==='muse'?hasMuseSubscription:false);
     return agentReadiness(name,item,{env,hasLiveSubscription});
   }

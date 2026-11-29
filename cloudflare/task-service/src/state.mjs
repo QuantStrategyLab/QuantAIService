@@ -165,8 +165,8 @@ export class TaskStore extends DurableObject {
   }
 
   #eventProviders() {
-    const configured = eventSubscriptionProviders(this.env);
-    return configured.length ? configured : [...EVENT_AGENTS];
+    if (this.env?.AGENT_PROVIDERS == null) return [...EVENT_AGENTS];
+    return eventSubscriptionProviders(this.env);
   }
 
   #row(owner, taskId) {
@@ -789,13 +789,21 @@ export class TaskStore extends DurableObject {
   #nextAlarmAt(minDelayMs = 10) {
     const hasImmediateTask = this.sql.exec("SELECT 1 FROM tasks WHERE status IN ('queued','submitting','cancel_requested') LIMIT 1").toArray().length > 0;
     const eventProviders = this.#eventProviders();
-    const placeholders = eventProviders.map(() => '?').join(',');
-    const hasPendingEvent = this.sql.exec(`SELECT 1 FROM events e JOIN tasks t ON t.id=e.task_id
-      LEFT JOIN native_notifications n ON n.seq=e.seq
-      WHERE e.status IN ('message','cancel_requested') AND t.status IN ('running','cancel_requested')
-        AND ((t.provider NOT IN (${placeholders}) AND json_extract(t.request,'$.mode')='agent' AND n.seq IS NULL)
-          OR (t.provider IN (${placeholders}) AND COALESCE(e.fanout_noted,0)=0 AND COALESCE(json_extract(t.handle,'$.acceptance'),'')<>'poll_pending'))
-      LIMIT 1`, ...eventProviders, ...eventProviders).toArray().length > 0;
+    const hasPendingEvent = eventProviders.length
+      ? (() => {
+          const placeholders = eventProviders.map(() => '?').join(',');
+          return this.sql.exec(`SELECT 1 FROM events e JOIN tasks t ON t.id=e.task_id
+            LEFT JOIN native_notifications n ON n.seq=e.seq
+            WHERE e.status IN ('message','cancel_requested') AND t.status IN ('running','cancel_requested')
+              AND ((t.provider NOT IN (${placeholders}) AND json_extract(t.request,'$.mode')='agent' AND n.seq IS NULL)
+                OR (t.provider IN (${placeholders}) AND COALESCE(e.fanout_noted,0)=0 AND COALESCE(json_extract(t.handle,'$.acceptance'),'')<>'poll_pending'))
+            LIMIT 1`, ...eventProviders, ...eventProviders).toArray().length > 0;
+        })()
+      : this.sql.exec(`SELECT 1 FROM events e JOIN tasks t ON t.id=e.task_id
+          LEFT JOIN native_notifications n ON n.seq=e.seq
+          WHERE e.status IN ('message','cancel_requested') AND t.status IN ('running','cancel_requested')
+            AND json_extract(t.request,'$.mode')='agent' AND n.seq IS NULL
+          LIMIT 1`).toArray().length > 0;
     if (hasImmediateTask || hasPendingEvent) return Date.now() + minDelayMs;
     const delivery = this.sql.exec("SELECT MIN(next_attempt) AS n FROM event_deliveries WHERE status='pending'").one().n;
     const completion = this.completions.nextAttempt();

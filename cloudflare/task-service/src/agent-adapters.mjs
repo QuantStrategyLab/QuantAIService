@@ -12,7 +12,7 @@ const rejected = (message = 'agent trigger rejected') => {
 const hasTriggerURL = (item) => typeof item?.url === 'string' && item.url.length > 0;
 const EVENT_SLOTS = new Set(['dot', 'muse']);
 
-const AGENT_ADAPTERS = Object.freeze({
+const AGENT_ADAPTERS = Object.freeze(Object.assign(Object.create(null), {
   dot_events: {
     supportsEventSubscription: true,
     deliveryMode: (name) => (EVENT_SLOTS.has(name) ? 'mcp_events' : 'unavailable'),
@@ -65,7 +65,7 @@ const AGENT_ADAPTERS = Object.freeze({
     deliveryMode: () => 'unavailable',
     readiness: () => [false, 'unavailable'],
   },
-});
+}));
 
 export function supportsEventSubscriptionType(type) {
   return Boolean(AGENT_ADAPTERS[type]?.supportsEventSubscription);

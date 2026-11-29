@@ -3,6 +3,7 @@ import test from 'node:test';
 import {readFileSync} from 'node:fs';
 import {apiConfiguration,apiModelCandidates,executeAPI,matchesModel,selectAPIModel,tierCandidates} from '../src/api.mjs';
 import {valueOf} from '../src/canonical.mjs';
+import {agentDeliveryMode,agentReadiness,eventSubscriptionProviders,supportsEventSubscriptionType} from '../src/agent-adapters.mjs';
 import {configuredProviderMode,decideRoute,maskProject,providerReadiness,resolveComplexity,resolveScenarioMode,validateRoutingConfig} from '../src/routing.mjs';
 
 // Quant-shaped fixtures (not Personal example_* / gemini-text catalogs).
@@ -488,4 +489,24 @@ test('tier_models policy resolves bundled config/api-tier-models.json and preser
     ['fixed-model'],
   );
   assert.throws(() => tierCandidates({type: 'unknown_api', tier_models: 'policy', model: 'x'}, 'standard'), /inference rejected/);
+});
+
+test('agent adapter lookups guard prototype keys and activeSubscriptions supports Set, Map, and plain objects', () => {
+  assert.equal(supportsEventSubscriptionType('dot_events'), true);
+  assert.equal(supportsEventSubscriptionType('toString'), false);
+  assert.equal(supportsEventSubscriptionType('constructor'), false);
+  assert.equal(agentDeliveryMode({AGENT_PROVIDERS: {bad: {type: 'toString'}}}, 'bad'), 'unavailable');
+  assert.deepEqual(agentReadiness('bad', {type: 'constructor'}), [false, 'unsupported']);
+  assert.deepEqual(
+    eventSubscriptionProviders({AGENT_PROVIDERS: {muse: {type: 'muse', enabled: true, url: 'https://example.com/hook', key_env: 'K'}}}),
+    [],
+  );
+
+  const configuredProviders = {dot: {type: 'dot_events', enabled: true}, toString: {type: 'dot_events', enabled: true}};
+  assert.deepEqual(providerReadiness('dot', {configuredProviders, activeSubscriptions: new Set(['dot'])}), [true, 'ready']);
+  assert.deepEqual(providerReadiness('dot', {configuredProviders, activeSubscriptions: new Set()}), [false, 'no_subscription']);
+  assert.deepEqual(providerReadiness('dot', {configuredProviders, activeSubscriptions: new Map([['dot', true]])}), [true, 'ready']);
+  assert.deepEqual(providerReadiness('dot', {configuredProviders, activeSubscriptions: new Map([['dot', false]])}), [false, 'no_subscription']);
+  assert.deepEqual(providerReadiness('dot', {configuredProviders, activeSubscriptions: {dot: true}}), [true, 'ready']);
+  assert.deepEqual(providerReadiness('toString', {configuredProviders, activeSubscriptions: {}}), [false, 'no_subscription']);
 });
