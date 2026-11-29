@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readFileSync} from 'node:fs';
-import {apiConfiguration,apiModelCandidates,executeAPI,matchesModel,selectAPIModel,tierCandidates} from '../src/api.mjs';
+import {apiConfiguration,apiModelCandidates,executeAPI,matchesModel,parsePolicyModelRequest,policyModelsForProvider,selectAPIModel,tierCandidates} from '../src/api.mjs';
 import {valueOf} from '../src/canonical.mjs';
+import {loadProjectPolicies} from '../src/policies.mjs';
+import {resolveTaskSubmission} from '../src/task-admission.mjs';
 import {agentDeliveryMode,agentReadiness,eventSubscriptionProviders,supportsEventSubscriptionType} from '../src/agent-adapters.mjs';
 import {configuredProviderMode,decideRoute,maskProject,providerReadiness,resolveComplexity,resolveScenarioMode,validateRoutingConfig} from '../src/routing.mjs';
 
@@ -509,4 +511,89 @@ test('agent adapter lookups guard prototype keys and activeSubscriptions support
   assert.deepEqual(providerReadiness('dot', {configuredProviders, activeSubscriptions: new Map([['dot', false]])}), [false, 'no_subscription']);
   assert.deepEqual(providerReadiness('dot', {configuredProviders, activeSubscriptions: {dot: true}}), [true, 'ready']);
   assert.deepEqual(providerReadiness('toString', {configuredProviders, activeSubscriptions: {}}), [false, 'no_subscription']);
+});
+
+test('loadProjectPolicies merges defaults, shards, and expands policy model allowlists', () => {
+  const env = {
+    API_PROVIDERS: {
+      openai: {type: 'openai_api', enabled: true, api_usage_authorized: true, tier_models: 'policy', key_env: 'K_OAI'},
+      gemini: {type: 'gemini_api', enabled: true, api_usage_authorized: true, tier_models: 'policy', key_env: 'K_GEM'},
+    },
+    PROJECT_POLICY_DEFAULTS: {
+      max_active: 6,
+      max_timeout_seconds: 600,
+      max_request_bytes: 200000,
+      providers: {'api:openai': 'openai', 'api:gemini': 'gemini'},
+      models: {openai: 'policy', gemini: 'policy'},
+    },
+    PROJECT_POLICIES: {
+      'Org/RepoA': {max_active: 12},
+    },
+    PROJECT_POLICIES_2: {
+      'Org/RepoB': {models: {openai: ['gpt-5.4-mini']}},
+    },
+  };
+  const policies = loadProjectPolicies(env);
+  assert.equal(Object.getPrototypeOf(policies), null);
+  assert.equal(policies['Org/RepoA'].max_active, 12);
+  assert.equal(policies['Org/RepoB'].max_active, 6);
+  assert.deepEqual(policies['Org/RepoA'].models.openai, policyModelsForProvider(env, 'openai'));
+  assert.deepEqual(policies['Org/RepoB'].models.openai, ['gpt-5.4-mini']);
+  assert.deepEqual(policies['Org/RepoB'].models.gemini, policyModelsForProvider(env, 'gemini'));
+  assert.throws(() => loadProjectPolicies({...env, PROJECT_POLICIES_3: {'Org/RepoA': {}}}), /duplicate project policy/);
+  assert.throws(() => loadProjectPolicies({...env, PROJECT_POLICIES: {'Org/Bad': {models: {missing: 'policy'}}}}), /project policies are not configured/);
+});
+
+test('resolveTaskSubmission resolves direct api policy:standard via live model probe', async () => {
+  assert.equal(parsePolicyModelRequest('policy'), 'standard');
+  assert.equal(parsePolicyModelRequest('policy:complex'), 'complex');
+  assert.equal(parsePolicyModelRequest('policy:unknown'), null);
+  assert.equal(parsePolicyModelRequest('gpt-5.4-mini'), null);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.endsWith('/models/gpt-5.4-mini')) {
+      return new Response(JSON.stringify({id: 'gpt-5.4-mini-2026-03-17'}), {status: 200});
+    }
+    return new Response(JSON.stringify({error: {code: 'model_not_found'}}), {status: 404});
+  };
+  try {
+    const env = {
+      K_OAI: 'test-key-value',
+      API_PROVIDERS: {
+        openai: {type: 'openai_api', enabled: true, api_usage_authorized: true, tier_models: 'policy', key_env: 'K_OAI'},
+      },
+      PROJECT_POLICIES: {
+        'Org/RepoA': {
+          max_active: 6,
+          providers: {'api:openai': 'openai'},
+          models: {openai: 'policy'},
+        },
+      },
+    };
+    const policy = loadProjectPolicies(env)['Org/RepoA'];
+    const req = {mode: 'api', profile: 'openai', model: 'policy:standard', objective: 'check', materials: [], output_schema: {}};
+    const canonical = JSON.stringify(req);
+    const resolved = await resolveTaskSubmission({
+      env,
+      owner: 'Org/RepoA',
+      policy,
+      request: req,
+      canonicalRequest: canonical,
+      usesRouting: false,
+      isSubscribed: async () => false,
+      denied: (m) => { throw new Error(m); },
+      invalid: (m) => { throw new Error(m); },
+    });
+    assert.equal(resolved.provider, 'openai');
+    assert.equal(resolved.request.model, 'gpt-5.4-mini');
+    assert.equal(resolved.request.complexity, 'standard');
+    const stored = JSON.parse(resolved.body);
+    assert.equal(stored.model, 'gpt-5.4-mini');
+    assert.equal(stored.complexity, 'standard');
+    assert.equal(apiConfiguration(env, 'openai', stored).model, 'gpt-5.4-mini');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

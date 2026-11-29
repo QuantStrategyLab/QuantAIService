@@ -6,6 +6,7 @@ import {callbackHost,classifyDelivery,emitEventLog,shortSubscriptionId} from './
 import {executeAPI} from './api.mjs';
 import {CompletionWebhooks} from './completion-webhooks.mjs';
 import {eventSubscriptionProviders,usesEventSubscription,wakeAgent} from './agent-adapters.mjs';
+import {loadProjectPolicies} from './policies.mjs';
 import {resolveTaskSubmission} from './task-admission.mjs';
 import {outputValid} from './validation.mjs';
 import {serialize,valueOf,objectNode,nodeFrom} from './canonical.mjs';
@@ -88,8 +89,7 @@ export class TaskStore extends DurableObject {
   constructor(ctx, env, organization) {
     super(ctx, env);
     if (env.ORGANIZATION_ID !== organization) denied("namespace organization mismatch");
-    this.policies = env.PROJECT_POLICIES;
-    if (!object(this.policies)) denied("project policies are not configured");
+    this.policies = loadProjectPolicies(env);
     this.sql = ctx.storage.sql;
     this.env = env;
     this.apiInFlight = new Set();

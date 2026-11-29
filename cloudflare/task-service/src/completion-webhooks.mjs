@@ -1,4 +1,5 @@
 // Server-configured terminal hints. Consumers dedupe and read authoritative tasks.
+import {loadProjectPolicies} from './policies.mjs';
 import {callbackURL} from './webhooks.mjs';
 const terminal=new Set(['completed','failed','cancelled','invalid_output']);
 const routeKeys=new Set(['enabled','profile','secret_env','url','timeout_ms']);
@@ -11,8 +12,9 @@ export class CompletionWebhooks {
     this.sql=sql;this.routes=new Map();
     const configured=env.COMPLETION_WEBHOOKS??{};
     if(!object(configured))throw new TypeError('invalid completion webhook configuration');
+    const policies=Object.keys(configured).length?loadProjectPolicies(env):Object.create(null);
     for(const [project,route] of Object.entries(configured)){
-      if(!Object.hasOwn(env.PROJECT_POLICIES,project)||!object(route)||
+      if(!Object.hasOwn(policies,project)||!object(route)||
           Object.keys(route).some(key=>!routeKeys.has(key))||typeof route.enabled!=='boolean'||
           typeof route.profile!=='string'||!route.profile||route.profile.length>100||route.profile.includes(':')){
         throw new TypeError('completion webhook project or route is not admitted');

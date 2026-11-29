@@ -1,4 +1,5 @@
 // Explicit worker project lists mirror the Python grant contract. Callers stay single-project.
+import {loadProjectPolicies} from './policies.mjs';
 const denied=()=>{throw Object.assign(new Error('project access denied'),{name:'PermissionError'});};
 export function workerContext(env,identity,project){
   const home=env.PROJECT_CONTEXTS?.[identity.projectId];
@@ -8,7 +9,9 @@ export function workerContext(env,identity,project){
   if(identity.provider===null||client?.provider!==identity.provider||!Array.isArray(client.projects)||!client.projects.includes(project))denied();
   const matches=Object.entries(env.PROJECT_CONTEXTS??{}).filter(([,c])=>c.project===project&&
     c.organization===identity.organization&&c.ownerId===identity.ownerId&&c.providers?.includes(identity.provider));
-  if(matches.length!==1||!env.PROJECT_POLICIES?.[project])denied();
+  let policies;
+  try{policies=loadProjectPolicies(env);}catch{denied();}
+  if(matches.length!==1||!policies[project])denied();
   return {...matches[0][1],projectId:matches[0][0]};
 }
 export function workerProjects(env,identity){
