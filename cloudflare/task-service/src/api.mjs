@@ -24,6 +24,35 @@ const REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', '
 const ANTHROPIC_EFFORTS = new Set(['low', 'medium', 'high']);
 const THINKING_BUDGET = {low: 0, medium: 1024, high: 8192};
 
+const POLICY_TIERS = new Set(['simple', 'standard', 'complex']);
+
+export function parsePolicyModelRequest(model) {
+  if (model === 'policy') return 'standard';
+  if (typeof model === 'string' && model.startsWith('policy:')) {
+    const tier = model.slice('policy:'.length);
+    return POLICY_TIERS.has(tier) ? tier : null;
+  }
+  return null;
+}
+
+export function policyModelsForProvider(env, provider) {
+  const item = env?.API_PROVIDERS?.[provider];
+  if (!object(item) || !Object.hasOwn(POLICY_PROVIDER_KEY, item.type)) return [];
+  const raw = !Object.hasOwn(item, 'tier_models') || item.tier_models === 'policy'
+    ? tierPolicy.tier_models?.[POLICY_PROVIDER_KEY[item.type]]
+    : item.tier_models;
+  if (!object(raw)) return [];
+  const seen = new Set();
+  for (const tier of ['simple', 'standard', 'complex']) {
+    const list = raw[tier];
+    if (!Array.isArray(list)) continue;
+    for (const model of list) {
+      if (typeof model === 'string' && modelId.test(model)) seen.add(model);
+    }
+  }
+  return [...seen];
+}
+
 export function tierCandidates(item, tier) {
   if (!Object.hasOwn(item, 'tier_models')) return [item.model];
   const raw = item.tier_models === 'policy'
@@ -37,13 +66,16 @@ export function tierCandidates(item, tier) {
 
 export function apiModelCandidates(env, provider, request, decision, admitted) {
   const item = env.API_PROVIDERS?.[provider];
-  if (!item || !Object.hasOwn(item, 'tier_models')) return [decision.model];
+  if (!item || !Object.hasOwn(item, 'tier_models')) return decision.model ? [decision.model] : [];
   const approved = tierCandidates(item, decision.tier);
-  const ordered = approved.includes(decision.model)
+  const ordered = decision.model && approved.includes(decision.model)
     ? [decision.model, ...approved.filter(model => model !== decision.model)]
     : approved;
+  const pinnedModel = Object.hasOwn(request, 'model') && parsePolicyModelRequest(request.model) === null
+    ? request.model
+    : null;
   return ordered.filter(model => admitted?.includes(model) &&
-    (!Object.hasOwn(request, 'model') || request.model === model));
+    (pinnedModel === null || pinnedModel === model));
 }
 
 function isMissingModelReadScope(raw) {

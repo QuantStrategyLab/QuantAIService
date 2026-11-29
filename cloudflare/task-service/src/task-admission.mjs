@@ -1,5 +1,5 @@
 // Route resolution and execution-mode admission for submitted tasks.
-import {apiConfiguration, apiModelCandidates, selectAPIModel} from './api.mjs';
+import {apiConfiguration, apiModelCandidates, parsePolicyModelRequest, selectAPIModel} from './api.mjs';
 import {
   eventSubscriptionProviders,
   supportsEventSubscriptionType,
@@ -92,6 +92,28 @@ export async function resolveTaskSubmission({
     }
     const route = profile === 'default' ? request.mode : `${request.mode}:${profile}`;
     provider = policy.providers[route];
+    const policyTier = parsePolicyModelRequest(request.model);
+    if (policyTier !== null) {
+      if (request.mode !== 'api' || !provider) denied('execution mode is unavailable');
+      let selected;
+      try {
+        selected = await selectAPIModel(
+          env,
+          provider,
+          {...request, complexity: policyTier},
+          {model: null, tier: policyTier},
+          policy.models?.[provider],
+        );
+      } catch {
+        denied('execution mode is unavailable');
+      }
+      if (!selected) denied('execution mode is unavailable');
+      resolvedRequest = {...request, model: selected, complexity: policyTier};
+      body = serialize(replaceFields(parseJson(canonicalRequest), {
+        model: nodeFrom(selected),
+        complexity: nodeFrom(policyTier),
+      }));
+    }
   }
 
   if (!['agent', 'api'].includes(resolvedRequest.mode) || !provider) denied('execution mode is unavailable');
