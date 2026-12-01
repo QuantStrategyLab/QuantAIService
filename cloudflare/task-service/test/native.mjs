@@ -784,6 +784,40 @@ try{
     assert.ok((await worker.eventStatuses(project,task.id)).includes('reassigned'));
   }finally{nativeReply=200;}
  });
+ await test('cancel during outcome_unknown records intent and blocks handoff',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  nativeReply=503;
+  try{
+    const task=await submit('push-cancel-unknown',{scenario:'push_pull',objective:'Cancel unknown',materials:[],output_schema:{type:'object'}});
+    const unknown=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.status==='outcome_unknown'?row:null;});
+    assert.equal(unknown.provider,'grok');
+    const response=await request('/v1/tasks/'+task.id+'/cancel',{method:'POST',headers:auth(tokens.caller),body:'{}'});
+    assert.equal((await response.json()).status,'outcome_unknown');
+    await worker.setAssignedAt(project,task.id,nowSec()-901);
+    await worker.triggerAlarm();await new Promise(resolve=>setTimeout(resolve,250));
+    const kept=await worker.taskInternals(project,task.id);
+    assert.equal(kept.provider,'grok');assert.equal(kept.status,'outcome_unknown');
+    assert.ok(!(await worker.eventStatuses(project,task.id)).includes('reassigned'));
+    const fallback=await rpc('tools/call',{name:'claim_task',arguments:{task_id:task.id,attempt_id:'duet-cancelled'}},tokens.duet);
+    assert.ok(fallback.body.error);
+  }finally{nativeReply=200;}
+ });
+ await test('timeout handoff clears the previous provider error',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  nativeReply=503;
+  try{
+    const task=await submit('push-handoff-clears-error',{scenario:'push_pull',objective:'Clear handoff error',materials:[],output_schema:{type:'object'}});
+    await until(async()=> (await get(task.id)).status==='outcome_unknown');
+    assert.equal((await get(task.id)).error,'acceptance_unknown');
+    await worker.setAssignedAt(project,task.id,nowSec()-901);
+    await worker.triggerAlarm();
+    const handed=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.provider==='claudeduet'?row:null;});
+    assert.equal(handed.status,'running');
+    assert.equal((await get(task.id)).error,null);
+  }finally{nativeReply=200;}
+ });
  await test('claimed push task is never handed off',async()=>{
   const nowSec=()=>Date.now()/1000;
   nativeReply=200;

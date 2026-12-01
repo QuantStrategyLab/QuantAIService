@@ -536,7 +536,7 @@ export class TaskStore extends DurableObject {
     return this.ctx.storage.transactionSync(() => {
       const row = this.#row(task.owner, task.id);
       // A claim, cancellation or a second handoff wins over this stale snapshot.
-      if (row.provider !== task.provider || row.worker || row.attempt) return null;
+      if (row.cancel_sent || row.provider !== task.provider || row.worker || row.attempt) return null;
       if (force) {
         // Wake rejection happens while the task is still submitting.
         if (row.status !== 'submitting') return null;
@@ -551,7 +551,7 @@ export class TaskStore extends DurableObject {
         reasoning_effort: nodeFrom(chosen.reasoning_effort),
       }));
       const at = now();
-      this.sql.exec('UPDATE tasks SET provider=?,request=?,fallbacks=?,assigned_at=?,updated=?,status=?,handle=? WHERE id=?',
+      this.sql.exec('UPDATE tasks SET provider=?,request=?,fallbacks=?,assigned_at=?,updated=?,status=?,handle=?,error=NULL WHERE id=?',
         chosen.provider, rewritten, remaining.length ? JSON.stringify(remaining) : null, at, at,
         targetPull ? 'running' : 'queued', targetPull ? pollHandle : null, task.id);
       this.sql.exec("INSERT INTO events(task_id,status,created) VALUES(?,?,?)", task.id, 'reassigned', at);
@@ -576,7 +576,7 @@ export class TaskStore extends DurableObject {
   // with stored fallbacks may move to the first ready fallback.
   async #handoffUnclaimed(timestamp, onPush) {
     const candidates = this.sql.exec(`SELECT * FROM tasks WHERE status IN ('running','outcome_unknown')
-      AND worker IS NULL AND attempt IS NULL AND fallbacks IS NOT NULL
+      AND cancel_sent=0 AND worker IS NULL AND attempt IS NULL AND fallbacks IS NOT NULL
       AND json_extract(request,'$.mode')='agent'`).toArray();
     for (const task of candidates) {
       if (task.assigned_at == null) continue;
@@ -704,7 +704,11 @@ export class TaskStore extends DurableObject {
       let acceptance=null;try{acceptance=row.handle?JSON.parse(row.handle).acceptance:null;}catch{}
       // Event/poll-pending rows cancel locally; leftover Cloud Agent handles need a stop report.
       if(row.status==='queued'||(unclaimedLocal&&['running','cancel_requested'].includes(row.status)&&acceptance!=='agent_started'))this.#state(taskId,'cancelled');
-      else if(!TERMINAL.has(row.status)&&!['outcome_unknown','cancel_requested'].includes(row.status))this.#state(taskId,'cancel_requested');
+      else if(!TERMINAL.has(row.status)){
+        // Record intent durably so a later claim timeout never hands off a cancelled task.
+        this.sql.exec('UPDATE tasks SET cancel_sent=1 WHERE id=?',taskId);
+        if(!['outcome_unknown','cancel_requested'].includes(row.status))this.#state(taskId,'cancel_requested');
+      }
       return this.get(owner,taskId);
     });
     await this.#wake();return record;
@@ -943,7 +947,7 @@ export class TaskStore extends DurableObject {
   #nextHandoffAt(timestamp = now()) {
     let next = null;
     for (const row of this.sql.exec(`SELECT provider,assigned_at FROM tasks WHERE status IN ('running','outcome_unknown')
-      AND worker IS NULL AND attempt IS NULL AND fallbacks IS NOT NULL
+      AND cancel_sent=0 AND worker IS NULL AND attempt IS NULL AND fallbacks IS NOT NULL
       AND json_extract(request,'$.mode')='agent'`).toArray()) {
       if (row.assigned_at == null) continue;
       const due = row.assigned_at + claimTimeoutSeconds(this.env, row.provider);
