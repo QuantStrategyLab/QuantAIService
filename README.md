@@ -78,12 +78,13 @@ Server configuration lives in a JSON file based on
 listening resource, the SQLite state path, accepted token issuers, and the
 provider backends. Replace every `CONFIGURE_*` placeholder with your own value.
 
-The reference configurations enable the primary agent provider slot (`enabled: true`) for long-running
-strategy backtest and review (`strategy_backtest_review`, `pr_code_review`),
-keep dormant secondary agent slots at `enabled: false` with
-no URLs or secrets, and configure disabled `openai` (`openai_api`), `claude`
-(`anthropic_api`), `gemini` (`gemini_api`), and `chatgpt-plan`
-(`chatgpt_plan_oauth`) API entries alongside `report_audit`,
+The reference configurations enable `clauderoutine` (`enabled: true`, push) with
+`claudeduet` (`enabled: true`, pull, hourly) as the ordered fallback for
+long-running strategy backtest and review (`strategy_backtest_review`,
+`pr_code_review`), keep dormant agent slots (`muse`, `grokbot`, `gemini_spark`,
+`dot`) at `enabled: false` with no URLs or secrets, and configure disabled
+`openai` (`openai_api`), `claude` (`anthropic_api`), `gemini` (`gemini_api`),
+and `chatgpt-plan` (`chatgpt_plan_oauth`) API entries alongside `report_audit`,
 `document_translation`, `quick_notification` (`mode: "api"`), and adaptive
 `strategy_research_summary` / `signal_context` (`mode: "auto"`) scenarios.
 See [`config/api-tier-models.json`](config/api-tier-models.json) and
