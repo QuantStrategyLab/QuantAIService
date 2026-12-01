@@ -67,6 +67,19 @@ const observed=Base=>class extends Base {
   async subscriptionColumns(){
     return this.sql.exec('PRAGMA table_info(subscriptions)').toArray().map(column=>column.name);
   }
+  async seedPresence(owner,provider,lastSeen){
+    this.sql.exec('INSERT INTO agent_presence(owner,provider,last_seen) VALUES(?,?,?) ON CONFLICT(owner,provider) DO UPDATE SET last_seen=excluded.last_seen',owner,provider,lastSeen);
+  }
+  async clearPresence(owner,provider){this.sql.exec('DELETE FROM agent_presence WHERE owner=? AND provider=?',owner,provider);}
+  async readPresence(owner,provider){const row=this.sql.exec('SELECT last_seen FROM agent_presence WHERE owner=? AND provider=?',owner,provider).toArray()[0];return row?row.last_seen:null;}
+  async setAssignedAt(owner,id,assignedAt){this.sql.exec('UPDATE tasks SET assigned_at=? WHERE id=? AND owner=?',assignedAt,id,owner);}
+  async taskInternals(owner,id){
+    const row=this.sql.exec('SELECT id,provider,status,handle,request,fallbacks,assigned_at,deadline,worker,attempt FROM tasks WHERE id=? AND owner=?',id,owner).toArray()[0];
+    return row?{...row,request:JSON.parse(row.request),handle:row.handle?JSON.parse(row.handle):null,fallbacks:row.fallbacks?JSON.parse(row.fallbacks):null}:null;
+  }
+  async eventStatuses(owner,id){return this.sql.exec('SELECT status FROM events WHERE task_id=? ORDER BY seq',id).toArray().map(row=>row.status);}
+  async nativeNotificationCount(){return this.sql.exec('SELECT COUNT(*) AS n FROM native_notifications').one().n;}
+  async triggerAlarm(){await this.ctx.storage.setAlarm(Date.now()+10);}
   async expireSubscription(id){
     this.sql.exec('UPDATE subscriptions SET expires=?,non_expiring=0,ttl_seconds=1 WHERE id=?',Date.now()/1000-1,id);
   }
@@ -80,6 +93,14 @@ export default class Fixture extends WorkerEntrypoint {
   async fillDeliveryQueue(id,count){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).fillDeliveryQueue(id,count);}
   async subscriptionRow(id){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).subscriptionRow(id);}
   async subscriptionColumns(){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).subscriptionColumns();}
+  async seedPresence(owner,provider,lastSeen){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).seedPresence(owner,provider,lastSeen);}
+  async clearPresence(owner,provider){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).clearPresence(owner,provider);}
+  async readPresence(owner,provider){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).readPresence(owner,provider);}
+  async setAssignedAt(owner,id,assignedAt){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).setAssignedAt(owner,id,assignedAt);}
+  async taskInternals(owner,id){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).taskInternals(owner,id);}
+  async eventStatuses(owner,id){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).eventStatuses(owner,id);}
+  async nativeNotificationCount(){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).nativeNotificationCount();}
+  async triggerAlarm(){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).triggerAlarm();}
   async expireSubscription(id){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).expireSubscription(id);}
   async subscriptionCount(){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).subscriptionCount();}
   async eventLogs(){return this.env.TASK_STATE.get(this.env.TASK_STATE.idFromName(this.env.TASK_STORE_NAME)).recentEventLogs();}

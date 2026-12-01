@@ -1,13 +1,15 @@
 // Route resolution and execution-mode admission for submitted tasks.
 import {apiConfiguration, apiModelCandidates, parsePolicyModelRequest, selectAPIModel} from './api.mjs';
 import {
+  agentCapabilities,
   eventSubscriptionProviders,
   supportsEventSubscriptionType,
   usesEventSubscription,
+  usesPullPoll,
   validateAgentTrigger,
 } from './agent-adapters.mjs';
 import {nodeFrom, parseJson, replaceFields, serialize} from './canonical.mjs';
-import {configuredProviderMode, decideRoute, providerReadiness} from './routing.mjs';
+import {configuredProviderMode, decideRoute, providerReadiness, requestHasImage} from './routing.mjs';
 
 export async function resolveTaskSubmission({
   env,
@@ -17,12 +19,14 @@ export async function resolveTaskSubmission({
   canonicalRequest,
   usesRouting,
   isSubscribed,
+  lastSeen,
   denied,
   invalid,
 }) {
   let provider;
   let resolvedRequest = request;
   let body = canonicalRequest;
+  let fallbacks = [];
 
   if (usesRouting) {
     const configured = {...(env.AGENT_PROVIDERS ?? {}), ...(env.API_PROVIDERS ?? {})};
@@ -38,7 +42,13 @@ export async function resolveTaskSubmission({
       decision = decideRoute(policy.routing, request, {
         project: owner,
         providerMode: (name) => configuredProviderMode(configured[name]),
-        providerReady: (name) => providerReadiness(name, {env, configuredProviders: configured, activeSubscriptions}),
+        providerReady: (name) => providerReadiness(name, {
+          env,
+          configuredProviders: configured,
+          activeSubscriptions,
+          lastSeen: typeof lastSeen === 'function' ? lastSeen(name) : null,
+        }),
+        providerCapabilities: (name) => agentCapabilities(env, name),
         entryReady: (name, entry, tier, effectiveMode) => {
           if (effectiveMode === 'api') {
             try {
@@ -48,6 +58,9 @@ export async function resolveTaskSubmission({
             } catch {
               return [false, 'api_model_mismatch'];
             }
+          }
+          if (effectiveMode === 'agent' && usesPullPoll(env, name)) {
+            return [env.AGENT_PROVIDERS?.[name]?.enabled === true, 'pull_poll_unavailable'];
           }
           if (effectiveMode === 'agent' && !usesEventSubscription(env, name)) {
             try {
@@ -60,6 +73,7 @@ export async function resolveTaskSubmission({
           return [true, 'ready'];
         },
       });
+      fallbacks = decision.fallbacks ?? [];
       if (decision.mode === 'api') {
         decision.model = await selectAPIModel(env, decision.provider, request, decision, policy.models[decision.provider]);
       }
@@ -125,7 +139,15 @@ export async function resolveTaskSubmission({
     }
   }
   if (resolvedRequest.mode === 'agent') {
-    if (usesEventSubscription(env, provider)) {
+    if (usesPullPoll(env, provider)) {
+      const item = env.AGENT_PROVIDERS?.[provider];
+      const [ready] = providerReadiness(provider, {
+        env,
+        configuredProviders: env.AGENT_PROVIDERS ?? {},
+        lastSeen: typeof lastSeen === 'function' ? lastSeen(provider) : null,
+      });
+      if (item?.enabled !== true || !ready) denied('execution mode is unavailable');
+    } else if (usesEventSubscription(env, provider)) {
       const item = env.AGENT_PROVIDERS?.[provider];
       if (!item || !supportsEventSubscriptionType(item.type) || item.enabled !== true) {
         denied('execution mode is unavailable');
@@ -138,7 +160,12 @@ export async function resolveTaskSubmission({
       }
     }
   }
+  // Direct (non-scenario) submissions bypass decideRoute's capability filter.
+  if (resolvedRequest.mode === 'agent' && requestHasImage(resolvedRequest) &&
+      agentCapabilities(env, provider).image_input === false) {
+    denied('provider does not accept image input');
+  }
   if (!policy.models[provider]?.includes(resolvedRequest.model)) denied('model is not admitted');
 
-  return {provider, request: resolvedRequest, body};
+  return {provider, request: resolvedRequest, body, fallbacks};
 }

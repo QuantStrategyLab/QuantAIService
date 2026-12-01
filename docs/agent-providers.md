@@ -1,7 +1,8 @@
 # Named agent providers
 
-`grokbot` (Grok Bot), `claudeduet` (Claude Duet) and `muse` (Muse Wonder agent)
-are separate provider identities. Existing `dot`, `grok`, `claude` and API routes
+`grokbot` (Grok Bot), `claudeduet` (Claude Duet), `gemini_spark` (Gemini Spark)
+and `muse` (Muse Wonder agent) are separate provider identities. Existing
+`dot`, `grok`, `claude` and API routes
 keep their meanings. Names are not interchangeable worker credentials or model
 attestations. Agent mode stays separate from API mode (`gemini_api` and similar).
 
@@ -9,33 +10,84 @@ attestations. Agent mode stays separate from API mode (`gemini_api` and similar)
 | --- | --- | --- | --- |
 | `muse` | `muse` | `true` | Asynchronous `webhook_trigger` (configured `url` + `key_env`) or `mcp_events` (`events/subscribe`) + OAuth MCP claim |
 | `grokbot` | `grok_webhook` | `false` | Opt-in Grok Bot Routine `webhook_trigger` (verified closed-loop; kept disabled by default) |
-| `claudeduet` | `claudeduet` | `false` | Scaffold only; disabled pending verified trigger protocol |
+| `claudeduet` | `claudeduet` | `false` | `pull_poll`; the agent schedules itself, lists assigned tasks, claims and reports over MCP |
+| `gemini_spark` | `gemini_spark` | `false` | `pull_poll`; Spark schedules itself and manually confirms every write tool call |
 | `dot` | `dot_events` | `false` | Opt-in Dot `mcp_events` subscription + OAuth MCP claim (verified closed-loop; kept disabled by default) |
 
 In `config/quant.example.json` and `cloudflare/task-service/wrangler.example.jsonc`, `muse` is `enabled: true` while `grokbot`, `claudeduet`, and `dot` remain `enabled: false` without URLs or secret bindings. The enclosing Python example service stays `enabled: false`. Synchronous API slots include `openai` (`openai_api`), `claude` (`anthropic_api`), `gemini` (`gemini_api`), and `chatgpt-plan` (`chatgpt_plan_oauth`), all disabled and unauthorized until configured; `max_output_tokens` supports `1..32768` and `timeout_seconds` supports `1..180`.
 
 To enable `grokbot`, supply an approved HTTPS Routine endpoint, `key_env` (`AI_SERVICE_GROKBOT_WEBHOOK_KEY`), and bound Secret; disabled `grok_webhook`/`claude_routine` entries skip URL and `key_env` checks during configuration validation. Without credentials, Python startup and Worker submission both reject enabled triggers. Disabled `dot_events` providers also fail closed (`disabled` or `not_configured`) in both Python and Worker runtimes. There is no fallback to Dot or API.
 
-Claude Duet is a different product from Claude Code Routines. The repositories
-and the [Duet getting-started documentation](https://support.claude.com/en/articles/17631495-get-started-with-claude-duet)
-do not establish a service-compatible trigger/receipt contract. Its reserved
-type accepts disabled registration only.
+## Pull-poll agents
 
-Setting it to `enabled: true` fails
-closed in both runtimes, without using Claude Code Routine tokens or inference
-API keys. No speculative Duet endpoint or Secret is configured.
+Claude Duet and Gemini Spark (`type: "gemini_spark"`) are consumer agents with
+no inbound API or webhook. They add the Worker as a custom MCP connector and run
+their own schedule. `deliveryMode` is `pull_poll`: the Worker makes no outbound
+call for these providers. Configure them without `url` or `key_env`:
 
-Confirm a supported trigger, scoped MCP connection, cancellation and delivery semantics
-before implementing a live adapter. The existing `claude_routine` adapter stays
-available for its original Claude Code purpose.
+```json
+{"AGENT_PROVIDERS":{"claudeduet":{"type":"claudeduet","enabled":true,"poll":{"claim_timeout_seconds":7200,"stale_after_seconds":10800},"capabilities":{"image_input":false}},"spark":{"type":"gemini_spark","enabled":true}}}
+```
+
+`poll.claim_timeout_seconds` (`60..86400`, default `7200`) bounds how long an
+unclaimed pull task stays with its current provider; `poll.stale_after_seconds`
+(`60..604800`, default `10800`) bounds how long a worker counts as live. Unknown
+keys and `url`/`key_env` are rejected. Push providers accept the optional
+top-level `claim_timeout_seconds` (`60..86400`, default `900`) without a `poll`
+block; the setting only controls claim-timeout handoff. The Python runtime
+accepts the same pull fields but fails closed at startup when either provider is
+`enabled: true`; pull-poll agents are served by the Cloudflare Worker only.
+
+Each scheduled run calls `list_assigned_tasks` (optional `project`, optional
+`limit` `1..20`, default `10`). It returns all eligible tasks up to the limit,
+oldest `assigned_at` first, with `task_id`, `project`, `status`, `revision`,
+`deadline` and `claimed`; materials are fetched with `get_task`. The call records
+`agent_presence(owner, provider, last_seen)` for every project scanned, and
+routing uses that presence as readiness (missing or older than
+`stale_after_seconds` is `stale`). `list_assigned_tasks` is only advertised for
+`pull_poll` providers.
+
+A queued pull task enters `running` with `handle.acceptance = "poll_pending"` and
+no outbound request. At submit the Worker stores the ordered `fallbacks` list.
+`fallbacks` and `assigned_at` are internal scheduling state and are not exposed
+in REST task records or OAuth MCP task snapshots.
+
+Claim-timeout handoff applies to any unclaimed agent-mode task with stored
+`fallbacks`, in either delivery order. If the task is still unclaimed after the
+current provider's `claim_timeout_seconds` (pull: `poll.claim_timeout_seconds`;
+push: top-level `claim_timeout_seconds`), the Worker reassigns it in one
+transaction to the first fallback whose provider is currently ready, rewrites
+the stored request model/reasoning effort, resets `assigned_at`, records a
+`reassigned` event, and drops consumed fallbacks. A ready push fallback returns
+the task to `queued` so the normal wake runs; a ready pull fallback enters
+`running` with `poll_pending`. Event-subscription agents (`dot_events`, `muse`
+without a trigger URL) are never handoff targets: their cursor-based fan-out
+cannot deliver a mid-flight reassignment exactly once. They remain valid
+primary providers. A due task that could not be handed off yet is retried after
+at most 60 seconds (immediately after a slow wake), never past its deadline.
+
+A definitive push-wake rejection (`submission_rejected`) also hands off
+immediately when a ready fallback exists. An ambiguous wake
+(`outcome_unknown`, timeout after send) never hands off immediately: the task
+keeps its current provider and waits for the same claim timeout, so a routine
+that did start can still claim it. The timeout pass includes unclaimed
+`outcome_unknown` tasks. A claimed task is never handed off, and the old
+provider can no longer claim it.
+
+Capabilities are declared per adapter: `claudeduet` has `write_needs_human:
+false`; `gemini_spark` has `write_needs_human: true` because Spark requires a
+manual confirmation for every write tool call. `image_input` comes from
+`capabilities.image_input` (default `false`); a submitted image task skips a
+candidate that declares `image_input: false`, while an undeclared push adapter
+keeps its previous behaviour.
 
 `muse` is the reserved long-conversation agent identity for Muse Wonder. It is
 not an API-mode model slot and must not share Gemini or ChatGPT plan routes.
-Shared surface with Dot / GrokBot / ClaudeDuet is the **Cloudflare Worker** task
-service (OAuth, queue, MCP claim/report). Each named agent keeps its own outbound
-wake channel; they must not share a Cursor Cloud Agents launch path.
+Shared surface with Dot / GrokBot / Claude Duet / Spark is the **Cloudflare
+Worker** task service (OAuth, queue, MCP claim/report). Each named agent keeps
+its own wake channel; they must not share a Cursor Cloud Agents launch path.
 
-The Cloudflare Worker uses a shared asynchronous callback core (durable task state, OAuth MCP claim/report, and signed `COMPLETION_WEBHOOKS` terminal callbacks) with platform-specific wake adapters in `cloudflare/task-service/src/agent-adapters.mjs` and `src/ai_service/providers.py`. Scheduled polling (`poll_muse_tasks` / `muse_poll_seconds`) is retired so idle agents consume zero wakeups.
+The Cloudflare Worker uses a shared asynchronous callback core (durable task state, OAuth MCP claim/report, and signed `COMPLETION_WEBHOOKS` terminal callbacks) with platform-specific adapters in `cloudflare/task-service/src/agent-adapters.mjs` and `src/ai_service/providers.py`. Scheduled polling (`poll_muse_tasks` / `muse_poll_seconds`) remains retired; pull-poll presence is recorded only when the agent itself lists tasks.
 
 ### Muse asynchronous wake modes
 
@@ -85,19 +137,21 @@ Grok Bot reuses [Routine webhook semantics](https://cursor.com/help/grok-bot/rou
 only task identifiers/revisions are sent, HTTP 200 means started, and completion
 requires the assigned worker's current claim and schema-valid report.
 
-Unknown
-acceptance is never retried or rerouted. Cancellation requires worker confirmation.
+Unknown acceptance is never retried immediately; an unclaimed task may still
+hand off to a ready fallback after its claim timeout. Cancellation requires
+worker confirmation.
 Model verification remains `unavailable` for native trigger receipts.
 
 Offline regressions cover schema compilation, enablement, missing credentials,
-scoped claim/report, cross-provider/project denial and no retry after ambiguous
-receipts. They use synthetic credentials and intercepted transports only; they
-do not verify real connections, billing, latency or business completion.
+scoped claim/report, cross-provider/project denial and no immediate retry after
+ambiguous receipts. They use synthetic credentials and intercepted transports
+only; they do not verify real connections, billing, latency or business
+completion.
 
 The native three-role briefing consumer also accepts the new provider names
 in its protected role binding. Distinct worker identities and current readback
 remain required; a name alone never yields approval, and `claudeduet` remains
-disabled until a verified adapter exists.
+disabled in the examples until an operator admits its Worker route and MCP grant.
 Preflight worker tool verification (`check_worker_tools`) accepts enabled
 owner-scoped `dot_events` or `muse` workers. Enable an agent project route
 only after verifying its delivery mode, MCP worker identity, cancellation, and

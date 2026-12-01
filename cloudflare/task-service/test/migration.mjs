@@ -125,6 +125,7 @@ test('export, import, alarm reconstruction, and DISPATCH_PAUSED preserve state w
       native_notifications: [],
       messages: [],
       muse_polls: [],
+      agent_presence: [{owner: 'Quant/SyntheticProject', provider: 'muse', last_seen: nowSec - 5}],
       subscriptions: [],
       event_deliveries: [],
       task_metadata_cursor_key: [
@@ -164,6 +165,7 @@ test('export, import, alarm reconstruction, and DISPATCH_PAUSED preserve state w
   assert.equal(snapshot.tables.tasks.length, 2);
   assert.equal(snapshot.tables.events.length, 2);
   assert.equal(snapshot.tables.task_metadata_cursor_key.length, 1);
+  assert.equal(snapshot.tables.agent_presence.length, 1);
 
   // 2. Import into fresh target store with DISPATCH_PAUSED=false
   const dst = makeWorker(makeBindings({MIGRATION_ADMIN_TOKEN: adminToken}), 'kv-dst');
@@ -198,6 +200,7 @@ test('export, import, alarm reconstruction, and DISPATCH_PAUSED preserve state w
   const dstExport = await (await dst.dispatchFetch('https://tasks.example.test/_admin/migration/export', {
     headers: {Authorization: `Bearer ${adminToken}`},
   })).json();
+  assert.deepEqual(dstExport.tables.agent_presence, snapshot.tables.agent_presence);
   const completedTask = dstExport.tables.tasks.find((r) => r.id === 'task-completed-1');
   assert.equal(completedTask.status, 'completed');
   assert.equal(completedTask.attempt, 'att-1');

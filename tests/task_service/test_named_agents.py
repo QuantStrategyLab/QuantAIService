@@ -89,10 +89,38 @@ class NamedAgentTests(unittest.TestCase):
     def test_duet_cannot_be_enabled_as_a_claude_code_routine(self):
         self.config['providers']['claudeduet']['enabled'] = True
         with patch('ai_service.server.os.environ.get', side_effect=AssertionError('credential read')):
-            with self.assertRaisesRegex(ValueError, 'Duet invocation is not configured'):
+            with self.assertRaisesRegex(ValueError, 'pull_poll agents are served by the Cloudflare Worker only'):
                 validate_configuration(self.config)
             with self.assertRaises(ValueError):
                 build_application(self.config)
+
+    def test_pull_poll_provider_configuration_rules(self):
+        base = copy.deepcopy(self.config)
+        base['providers']['spark'] = {
+            'type': 'gemini_spark', 'enabled': False,
+            'poll': {'claim_timeout_seconds': 60, 'stale_after_seconds': 60},
+            'capabilities': {'image_input': True},
+        }
+        with patch('ai_service.server.os.environ.get', side_effect=AssertionError('credential read')):
+            validate_configuration(base)
+        for change, message in (
+            ({'url': 'https://example.test/x'}, 'url or key_env'),
+            ({'key_env': 'K'}, 'url or key_env'),
+            ({'unknown': True}, 'unknown pull_poll'),
+            ({'poll': {'claim_timeout_seconds': 59}}, 'invalid poll.claim_timeout_seconds'),
+            ({'poll': {'stale_after_seconds': 604801}}, 'invalid poll.stale_after_seconds'),
+            ({'poll': {'unknown': 1}}, 'unknown poll fields'),
+            ({'capabilities': {'image_input': 'yes'}}, 'boolean'),
+        ):
+            candidate = copy.deepcopy(base)
+            candidate['providers']['spark'].update(change)
+            with self.assertRaisesRegex(ValueError, message):
+                validate_configuration(candidate)
+        enabled = copy.deepcopy(base)
+        enabled['providers']['spark']['enabled'] = True
+        with patch('ai_service.server.os.environ.get', side_effect=AssertionError('credential read')):
+            with self.assertRaisesRegex(ValueError, 'pull_poll agents are served by the Cloudflare Worker only'):
+                validate_configuration(enabled)
 
     def test_muse_event_provider_needs_no_cursor_credential(self):
         self.config['providers']['muse']['enabled'] = True

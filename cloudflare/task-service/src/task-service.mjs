@@ -7,6 +7,7 @@ import {insufficientScope} from '@cloudflare/workers-oauth-provider';
 import {parseJson, serialize, valueOf, field, nodeFrom, objectNode, replaceFields} from './canonical.mjs';
 import {check, checkOutputSchema, outputValid} from './validation.mjs';
 import {EVENT_AGENTS} from './routing.mjs';
+import {usesPullPoll} from './agent-adapters.mjs';
 import {REQUEST} from './request-contract.mjs';
 const fail=(name)=>{throw Object.assign(new Error(name),{name});};
 const bad=()=>fail('ValueError'), denied=()=>fail('PermissionError');
@@ -24,6 +25,7 @@ export const TOOLS=[
   ['report_task_result','Report a final advisory result for the claimed attempt and current revision.',Object.keys(fields),['task_id','attempt_id','revision','status']]
 ].map(([name,description,allowed,required])=>({name,description,inputSchema:schema(Object.fromEntries(allowed.map(k=>[k,fields[k]])),required),securitySchemes:securitySchemes(['tasks:work'])}));
 const MESSAGE=schema({text:string,materials:{type:'array'}},['text']);
+const LIST_ASSIGNED={name:'list_assigned_tasks',description:'List this pull worker assigned tasks across its projects. Call periodically; returns task ids only.',inputSchema:schema({project:{type:'string'},limit:{type:'integer',minimum:1,maximum:20,default:10}},[]),securitySchemes:securitySchemes(['tasks:work'])};
 
 export class TaskService extends WorkerEntrypoint {
   context(identity,request,selectedProject){
@@ -110,11 +112,13 @@ export class TaskService extends WorkerEntrypoint {
   tools(c){
     const projects=workerProjects(this.env,c.identity);
     const scoped=tool=>projects.length<2?tool:{...tool,inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,project:{type:'string',enum:projects}}}};
+    // Pull workers own no event channel; they discover one list tool instead.
+    const base=c.provider!==null&&usesPullPoll(this.env,c.provider)?[...TOOLS,LIST_ASSIGNED]:TOOLS;
     // Advertise event tools for Dot/Muse; token scope is enforced on use.
-    if(!EVENT_AGENTS.has(c.provider))return TOOLS.map(scoped);
+    if(!EVENT_AGENTS.has(c.provider))return base.map(scoped);
     const subscriptionId=schema({subscription_id:{type:'string',minLength:1,maxLength:200}});
     const eventTools=[['get_event_subscription','Read an owned subscription, including callback host and last delivery.',subscriptionId],['delete_event_subscription','Delete an owned subscription and stop delivery.',subscriptionId],['list_event_subscriptions','List the caller subscriptions for the selected project. Callback host and last delivery only.',schema({})]];
-    return [...TOOLS,...eventTools.map(([name,description,inputSchema])=>({name,description,inputSchema,securitySchemes:securitySchemes(EVENT_SCOPES)}))].map(scoped);
+    return [...base,...eventTools.map(([name,description,inputSchema])=>({name,description,inputSchema,securitySchemes:securitySchemes(EVENT_SCOPES)}))].map(scoped);
   }
   async mcp(request,c){
     const root=parseJson(await request.text()),message=valueOf(root);
@@ -148,6 +152,21 @@ export class TaskService extends WorkerEntrypoint {
           c=this.context(c.identity,request,a.project??c.project);
           if(this.writeFrozen()&&['delete_event_subscription','claim_task','report_task_result'].includes(params.name)){
             return ordinary({jsonrpc:'2.0',id:message.id,error:{code:-32000,message:'service_write_frozen'}});
+          }
+          if(params.name==='list_assigned_tasks'){
+            const allowed=workerProjects(this.env,c.identity);
+            const projects=a.project===undefined?allowed:[a.project];
+            if(projects.some(project=>!allowed.includes(project)))denied();
+            const limit=a.limit??10;
+            if(!Number.isSafeInteger(limit)||limit<1||limit>20)bad();
+            const store=this.store();
+            const rows=await store.listAssignedTasks(c.provider,c.worker,projects,limit);
+            // Presence is an observation, not a write of task state: frozen stores
+            // still list their queue but do not advance the liveness clock.
+            if(!this.writeFrozen())await store.recordAgentPresence(c.provider,projects);
+            const value={tasks:rows.map(row=>({task_id:row.id,project:row.owner,status:row.status,revision:row.revision,deadline:row.deadline,claimed:row.worker!==null}))};
+            result=objectNode([['content',nodeFrom([{type:'text',text:JSON.stringify(value)}])],['structuredContent',nodeFrom(value)],['isError',nodeFrom(false)]]);
+            break;
           }
           if(['get_event_subscription','delete_event_subscription','list_event_subscriptions'].includes(params.name)){
             if(!c.scopes.includes('events:subscribe')){
