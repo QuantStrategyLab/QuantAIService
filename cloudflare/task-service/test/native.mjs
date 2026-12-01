@@ -573,6 +573,231 @@ try{
   assert.equal((await call('report_task_result',{task_id:eventTask.id,attempt_id:'muse-evt-attempt',revision:1,status:'completed',output})).body.result.structuredContent.status,'completed');
   assert.equal((await call('delete_event_subscription',{subscription_id:subReply.body.result.id})).body.result.structuredContent.status,'gone');
  });
+ await test('pull_poll delivery, listing and presence are provider scoped',async()=>{
+  const duetClient=(await worker.client('http://localhost:8989/callback')).clientId;
+  const sparkClient=(await worker.client('http://localhost:8989/callback')).clientId;
+  policy.AUTH_CLIENTS={...policy.AUTH_CLIENTS,
+   [duetClient]:{provider:'claudeduet',scopes:['tasks:read','tasks:work'],resources:[origin+'/mcp']},
+   [sparkClient]:{provider:'spark',scopes:['tasks:read','tasks:work'],resources:[origin+'/mcp']}};
+  const pullAdmissions=JSON.parse(policy.ADMISSIONS_JSON);
+  const pullAdmission=pullAdmissions.find(row=>row.githubUserId==='10001');
+  pullAdmission.clientIds.push(duetClient,sparkClient);pullAdmission.providers.push('claudeduet','spark');
+  policy.ADMISSIONS_JSON=JSON.stringify(pullAdmissions);
+  policy.PROJECT_CONTEXTS[projectId].providers.push('claudeduet','spark');
+  policy.AGENT_PROVIDERS.claudeduet={type:'claudeduet',enabled:true,poll:{claim_timeout_seconds:60,stale_after_seconds:60},capabilities:{image_input:false}};
+  policy.AGENT_PROVIDERS.spark={type:'gemini_spark',enabled:true,poll:{claim_timeout_seconds:60,stale_after_seconds:60},capabilities:{image_input:true}};
+  policy.PROJECT_POLICIES[project].models.claudeduet=['duet-model'];
+  policy.PROJECT_POLICIES[project].models.spark=['spark-model'];
+  policy.PROJECT_POLICIES[project].providers['agent:spark']='spark';
+  policy.PROJECT_POLICIES[project].max_active=60;
+  const tier={claudeduet:{model:'duet-model',reasoning_effort:'low'},spark:{model:'spark-model',reasoning_effort:'low'},grok:{model:'configured-bot',reasoning_effort:'low'}};
+  policy.PROJECT_POLICIES[project].routing={schema_version:'task.routing.v1',
+   scenarios:{
+    pull_handoff:{mode:'agent',providers:['claudeduet','spark'],matching:{default_complexity:'simple'}},
+    pull_image:{mode:'agent',providers:['claudeduet','spark'],matching:{default_complexity:'simple',min_with_image:'simple'}},
+    pull_push:{mode:'agent',providers:['claudeduet','grok'],matching:{default_complexity:'simple'}},
+    push_pull:{mode:'agent',providers:['grok','claudeduet'],matching:{default_complexity:'simple'}},
+   },complexity_tiers:{simple:tier,standard:tier,complex:tier}};
+  await worker.policy({AUTH_CLIENTS:policy.AUTH_CLIENTS,ADMISSIONS_JSON:policy.ADMISSIONS_JSON,PROJECT_CONTEXTS:policy.PROJECT_CONTEXTS,PROJECT_POLICIES:policy.PROJECT_POLICIES});
+  await mf.setOptions({cf:false,handleRuntimeStdio,workers:[{name:'personal',modules:true,script:fixture,compatibilityDate:'2026-07-30',compatibilityFlags:['global_fetch_strictly_public'],bindings:policy,kvNamespaces:{OAUTH_KV:'test-oauth'},durableObjects:{TASK_STATE:{className:stateClass,useSQLite:true}},serviceBindings:{TASK_SERVICE:{name:'personal',entrypoint:'TaskService'}},outboundService}]});
+  worker=await mf.getWorker();
+  tokens.duet=await mint('claudeduet',origin+'/mcp',['tasks:read','tasks:work'],duetClient);
+  tokens.spark=await mint('spark',origin+'/mcp',['tasks:read','tasks:work'],sparkClient);
+  await worker.seedPresence(project,'claudeduet',Date.now()/1000);
+  await worker.clearPresence(project,'spark');
+  const beforeOutbound=outbound,beforeNative=nativeCalls.length;
+  const task=await submit('pull-first',{scenario:'pull_handoff',objective:'Synthetic pull task',materials:[],output_schema:{type:'object'}});
+  await until(async()=> (await get(task.id)).status==='running');
+  const internals=await worker.taskInternals(project,task.id);
+  assert.equal(internals.handle.acceptance,'poll_pending');assert.equal(internals.provider,'claudeduet');
+  assert.deepEqual(internals.fallbacks,[{provider:'spark',model:'spark-model',reasoning_effort:'low'}]);
+  assert.equal(nativeCalls.length,beforeNative);assert.equal(outbound,beforeOutbound);
+  const duetTools=(await rpc('tools/list',{},tokens.duet)).body.result.tools.map(t=>t.name);
+  assert.ok(duetTools.includes('list_assigned_tasks'));
+  assert.ok(!(await rpc('tools/list',{},tokens.dot)).body.result.tools.some(t=>t.name==='list_assigned_tasks'));
+  await worker.clearPresence(project,'claudeduet');
+  const listed=(await rpc('tools/call',{name:'list_assigned_tasks',arguments:{}},tokens.duet)).body.result.structuredContent.tasks;
+  assert.ok(listed.some(row=>row.task_id===task.id&&row.project===project&&row.status==='running'&&row.claimed===false));
+  assert.ok(listed.every(row=>!Object.hasOwn(row,'materials')));
+  const seen=await worker.readPresence(project,'claudeduet');assert.ok(seen&&Date.now()/1000-seen<5);
+  const sparkList=(await rpc('tools/call',{name:'list_assigned_tasks',arguments:{}},tokens.spark)).body.result.structuredContent.tasks;
+  assert.equal(sparkList.some(row=>row.task_id===task.id),false);
+  assert.ok((await rpc('tools/call',{name:'list_assigned_tasks',arguments:{limit:21}},tokens.duet)).body.error);
+  // Pull message events stay local: they must not enqueue a native wake.
+  const beforeNotifications=await worker.nativeNotificationCount(),beforeMessageOutbound=outbound;
+  await request('/v1/tasks/'+task.id+'/messages',{method:'POST',headers:{...auth(tokens.caller),'Idempotency-Key':'pull-message'},body:JSON.stringify({text:'synthetic pull update'})});
+  await worker.alarmProbe('tick');
+  assert.equal(await worker.nativeNotificationCount(),beforeNotifications);
+  assert.equal(outbound,beforeMessageOutbound);
+ });
+ await test('pull list drains a batch oldest first and stale routing skips to the next provider',async()=>{
+  const base=Date.now()/1000;
+  await worker.seedPresence(project,'claudeduet',base);
+  const batch=[];
+  for(const offset of [0,1,2])batch.push(await submit('pull-batch-'+offset,{scenario:'pull_handoff',objective:'Batch pull '+offset,materials:[],output_schema:{type:'object'}}));
+  for(const task of batch)await until(async()=> (await get(task.id)).status==='running');
+  for(const [index,task] of batch.entries())await worker.setAssignedAt(project,task.id,base-30+index*10);
+  const listed=(await rpc('tools/call',{name:'list_assigned_tasks',arguments:{limit:20}},tokens.duet)).body.result.structuredContent.tasks;
+  const positions=batch.map(task=>listed.findIndex(row=>row.task_id===task.id));
+  assert.ok(positions.every(position=>position>=0));
+  assert.deepEqual(positions,[...positions].sort((a,b)=>a-b));
+  await worker.clearPresence(project,'claudeduet');
+  await worker.seedPresence(project,'spark',Date.now()/1000);
+  const stale=await submit('pull-stale-skip',{scenario:'pull_handoff',objective:'Stale skip',materials:[],output_schema:{type:'object'}});
+  await until(async()=> (await get(stale.id)).status==='running');
+  assert.equal((await worker.taskInternals(project,stale.id)).provider,'spark');
+  const image={type:'image',mime_type:'image/png',base64:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jrN8AAAAASUVORK5CYII='};
+  const imageTask=await submit('pull-image-skip',{scenario:'pull_image',objective:'Image pull',materials:[image],output_schema:{type:'object'}});
+  await until(async()=> (await get(imageTask.id)).status==='running');
+  assert.equal((await worker.taskInternals(project,imageTask.id)).provider,'spark');
+ });
+ await test('unclaimed pull task hands off after claim timeout and the old provider cannot claim it',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  await worker.seedPresence(project,'spark',nowSec()-3600);
+  const task=await submit('pull-handoff',{scenario:'pull_handoff',objective:'Handoff task',materials:[],output_schema:{type:'object'}});
+  await until(async()=> (await get(task.id)).status==='running');
+  const before=await worker.taskInternals(project,task.id);
+  assert.equal(before.provider,'claudeduet');
+  await worker.setAssignedAt(project,task.id,nowSec()-120);
+  await worker.triggerAlarm();await new Promise(resolve=>setTimeout(resolve,250));
+  assert.equal((await worker.taskInternals(project,task.id)).provider,'claudeduet');
+  await worker.seedPresence(project,'spark',nowSec());
+  await worker.triggerAlarm();
+  const handed=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.provider==='spark'?row:null;});
+  assert.equal(handed.status,'running');assert.equal(handed.handle.acceptance,'poll_pending');
+  assert.equal(handed.request.model,'spark-model');assert.equal(handed.request.reasoning_effort,'low');assert.deepEqual(handed.fallbacks,null);
+  assert.ok(handed.assigned_at>nowSec()-10);
+  assert.ok((await worker.eventStatuses(project,task.id)).includes('reassigned'));
+  const oldClaim=await rpc('tools/call',{name:'claim_task',arguments:{task_id:task.id,attempt_id:'duet-late'}},tokens.duet);
+  assert.equal(oldClaim.body.error.code,-32003);
+  const newClaim=await rpc('tools/call',{name:'claim_task',arguments:{task_id:task.id,attempt_id:'spark-claim'}},tokens.spark);
+  assert.equal(newClaim.body.result.structuredContent.status,'running');
+ });
+ await test('claimed pull task is never handed off and unclaimed cancel is local',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  await worker.seedPresence(project,'spark',nowSec()-3600);
+  const claimed=await submit('pull-claimed',{scenario:'pull_handoff',objective:'Claimed task',materials:[],output_schema:{type:'object'}});
+  await until(async()=> (await get(claimed.id)).status==='running');
+  assert.equal((await rpc('tools/call',{name:'claim_task',arguments:{task_id:claimed.id,attempt_id:'duet-claim'}},tokens.duet)).body.result.structuredContent.status,'running');
+  await worker.setAssignedAt(project,claimed.id,nowSec()-120);
+  await worker.seedPresence(project,'spark',nowSec());
+  await worker.triggerAlarm();await new Promise(resolve=>setTimeout(resolve,250));
+  const kept=await worker.taskInternals(project,claimed.id);
+  assert.equal(kept.provider,'claudeduet');assert.equal(kept.worker!==null,true);
+  assert.deepEqual(kept.fallbacks,[{provider:'spark',model:'spark-model',reasoning_effort:'low'}]);
+  const cancelled=await submit('pull-cancel',{scenario:'pull_handoff',objective:'Cancel pull',materials:[],output_schema:{type:'object'}});
+  await until(async()=> (await get(cancelled.id)).status==='running');
+  const response=await request('/v1/tasks/'+cancelled.id+'/cancel',{method:'POST',headers:auth(tokens.caller),body:'{}'});
+  assert.equal((await response.json()).status,'cancelled');
+  assert.equal((await worker.taskInternals(project,cancelled.id)).worker,null);
+ });
+ await test('a ready push fallback re-enters the normal queued wake path',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  const before=nativeCalls.length;
+  const task=await submit('pull-push-handoff',{scenario:'pull_push',objective:'Push fallback',materials:[],output_schema:{type:'object'}});
+  await until(async()=> (await get(task.id)).status==='running');
+  const original=await worker.taskInternals(project,task.id);
+  assert.equal(original.provider,'claudeduet');assert.deepEqual(original.fallbacks,[{provider:'grok',model:'configured-bot',reasoning_effort:'low'}]);
+  await worker.setAssignedAt(project,task.id,nowSec()-120);
+  await worker.triggerAlarm();
+  const handed=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.provider==='grok'&&row.handle?row:null;});
+  assert.equal(handed.handle.acceptance,'routine_started');
+  assert.ok(nativeCalls.slice(before).some(event=>event.task_id===task.id&&event.change==='requested'));
+  assert.ok((await worker.eventStatuses(project,task.id)).includes('reassigned'));
+ });
+ await test('public task records never expose routing handoff internals',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  const task=await submit('pull-private-record',{scenario:'pull_handoff',objective:'Private record',materials:[],output_schema:{type:'object'}});
+  await until(async()=> (await get(task.id)).status==='running');
+  const rest=await get(task.id);
+  assert.equal(Object.hasOwn(rest,'fallbacks'),false);
+  assert.equal(Object.hasOwn(rest,'assigned_at'),false);
+  const snapshot=(await rpc('tools/call',{name:'get_task',arguments:{task_id:task.id}},tokens.duet)).body.result;
+  assert.ok(snapshot.structuredContent);
+  assert.equal(Object.hasOwn(snapshot.structuredContent,'fallbacks'),false);
+  assert.equal(Object.hasOwn(snapshot.structuredContent,'assigned_at'),false);
+  assert.ok(!snapshot.content[0].text.includes('fallbacks'));
+  assert.ok(!snapshot.content[0].text.includes('assigned_at'));
+  // The store still owns both values internally for handoff scheduling.
+  const internals=await worker.taskInternals(project,task.id);
+  assert.deepEqual(internals.fallbacks,[{provider:'spark',model:'spark-model',reasoning_effort:'low'}]);
+  assert.equal(typeof internals.assigned_at,'number');
+  await request('/v1/tasks/'+task.id+'/cancel',{method:'POST',headers:auth(tokens.caller),body:'{}'});
+ });
+ await test('unclaimed push task hands off to a ready pull fallback after its claim timeout',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  nativeReply=200;
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  const before=nativeCalls.length;
+  const task=await submit('push-timeout-handoff',{scenario:'push_pull',objective:'Push timeout',materials:[],output_schema:{type:'object'}});
+  const running=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.status==='running'&&row.handle?row:null;});
+  assert.equal(running.provider,'grok');
+  assert.deepEqual(running.fallbacks,[{provider:'claudeduet',model:'duet-model',reasoning_effort:'low'}]);
+  assert.ok(nativeCalls.slice(before).some(event=>event.task_id===task.id&&event.change==='requested'));
+  await worker.setAssignedAt(project,task.id,nowSec()-901);
+  await worker.triggerAlarm();
+  const handed=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.provider==='claudeduet'?row:null;});
+  assert.equal(handed.status,'running');assert.equal(handed.handle.acceptance,'poll_pending');
+  assert.equal(handed.request.model,'duet-model');assert.equal(handed.request.reasoning_effort,'low');
+  assert.deepEqual(handed.fallbacks,null);
+  assert.ok((await worker.eventStatuses(project,task.id)).includes('reassigned'));
+  await assert.rejects(async()=>worker.nativeClaim(project,task.id,'grok'));
+  assert.equal((await rpc('tools/call',{name:'claim_task',arguments:{task_id:task.id,attempt_id:'duet-after-push'}},tokens.duet)).body.result.structuredContent.status,'running');
+ });
+ await test('definitively rejected push wake hands off immediately',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  nativeReply=401;
+  try{
+    const before=nativeCalls.length;
+    const task=await submit('push-rejected-handoff',{scenario:'push_pull',objective:'Push rejected',materials:[],output_schema:{type:'object'}});
+    const handed=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.provider==='claudeduet'?row:null;});
+    assert.equal(handed.status,'running');assert.equal(handed.handle.acceptance,'poll_pending');
+    assert.equal(handed.request.model,'duet-model');
+    assert.deepEqual(handed.fallbacks,null);
+    assert.ok(nativeCalls.slice(before).some(event=>event.task_id===task.id&&event.change==='requested'));
+    const statuses=await worker.eventStatuses(project,task.id);
+    assert.ok(statuses.includes('reassigned'));assert.ok(!statuses.includes('failed'));
+  }finally{nativeReply=200;}
+ });
+ await test('ambiguous push wake waits for the claim timeout before handoff',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  nativeReply='timeout';
+  try{
+    const task=await submit('push-ambiguous-handoff',{scenario:'push_pull',objective:'Push ambiguous',materials:[],output_schema:{type:'object'}});
+    const unknown=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.status==='outcome_unknown'?row:null;});
+    assert.equal(unknown.provider,'grok');
+    await worker.triggerAlarm();await new Promise(resolve=>setTimeout(resolve,250));
+    const waiting=await worker.taskInternals(project,task.id);
+    assert.equal(waiting.provider,'grok');assert.equal(waiting.status,'outcome_unknown');
+    assert.ok(!(await worker.eventStatuses(project,task.id)).includes('reassigned'));
+    await worker.setAssignedAt(project,task.id,nowSec()-901);
+    await worker.triggerAlarm();
+    const handed=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.provider==='claudeduet'?row:null;});
+    assert.equal(handed.status,'running');assert.equal(handed.handle.acceptance,'poll_pending');
+    assert.deepEqual(handed.fallbacks,null);
+    assert.ok((await worker.eventStatuses(project,task.id)).includes('reassigned'));
+  }finally{nativeReply=200;}
+ });
+ await test('claimed push task is never handed off',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  nativeReply=200;
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  const task=await submit('push-claimed',{scenario:'push_pull',objective:'Push claimed',materials:[],output_schema:{type:'object'}});
+  const running=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.status==='running'&&row.handle?row:null;});
+  assert.equal(running.provider,'grok');
+  await worker.nativeClaim(project,task.id,'grok');
+  await worker.setAssignedAt(project,task.id,nowSec()-901);
+  await worker.triggerAlarm();await new Promise(resolve=>setTimeout(resolve,250));
+  const kept=await worker.taskInternals(project,task.id);
+  assert.equal(kept.provider,'grok');assert.ok(kept.worker);
+  assert.deepEqual(kept.fallbacks,[{provider:'claudeduet',model:'duet-model',reasoning_effort:'low'}]);
+ });
  await test('expired outcome_unknown tasks do not exhaust active task quota',async()=>{
   const quotaProject=organizationId+'/QuotaProject',quotaId=projectId+'-quota';
   const quotaClientId=(await worker.client('http://localhost:8989/callback')).clientId;

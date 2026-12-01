@@ -5,12 +5,12 @@ import {callbackURL,signingKey,signedHeaders} from './webhooks.mjs';
 import {callbackHost,classifyDelivery,emitEventLog,shortSubscriptionId} from './delivery-log.mjs';
 import {executeAPI} from './api.mjs';
 import {CompletionWebhooks} from './completion-webhooks.mjs';
-import {eventSubscriptionProviders,usesEventSubscription,wakeAgent} from './agent-adapters.mjs';
+import {agentCapabilities,claimTimeoutSeconds,eventSubscriptionProviders,usesEventSubscription,usesPullPoll,validateAgentProviders,wakeAgent} from './agent-adapters.mjs';
 import {loadProjectPolicies} from './policies.mjs';
 import {resolveTaskSubmission} from './task-admission.mjs';
 import {outputValid} from './validation.mjs';
-import {serialize,valueOf,objectNode,nodeFrom} from './canonical.mjs';
-import {admittedProviders,configuredProviderMode,EVENT_AGENTS,validateRoutingConfig} from './routing.mjs';
+import {serialize,valueOf,objectNode,nodeFrom,parseJson,replaceFields} from './canonical.mjs';
+import {admittedProviders,configuredProviderMode,EVENT_AGENTS,providerReadiness,requestHasImage,validateRoutingConfig} from './routing.mjs';
 import { DurableObject } from "cloudflare:workers";
 
 // M1 is a storage capability, not an HTTP API or an authentication layer.
@@ -90,6 +90,7 @@ export class TaskStore extends DurableObject {
     super(ctx, env);
     if (env.ORGANIZATION_ID !== organization) denied("namespace organization mismatch");
     this.policies = loadProjectPolicies(env);
+    validateAgentProviders(env);
     this.sql = ctx.storage.sql;
     this.env = env;
     this.apiInFlight = new Set();
@@ -115,6 +116,7 @@ export class TaskStore extends DurableObject {
         PRIMARY KEY(task_id, idem));
     `);
     this.sql.exec('CREATE TABLE IF NOT EXISTS muse_polls (owner TEXT PRIMARY KEY, identity_json TEXT NOT NULL, seen REAL NOT NULL)');
+    this.sql.exec('CREATE TABLE IF NOT EXISTS agent_presence (owner TEXT NOT NULL, provider TEXT NOT NULL, last_seen REAL NOT NULL, PRIMARY KEY(owner,provider))');
     this.sql.exec(`CREATE TABLE IF NOT EXISTS completion_deliveries (
       route TEXT NOT NULL, seq INTEGER NOT NULL, owner TEXT NOT NULL, body TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
@@ -145,6 +147,9 @@ export class TaskStore extends DurableObject {
     // Additive TTL columns: older Durable Object SQLite rows keep delivering with non_expiring=0.
     ensureColumn(this.sql, 'subscriptions', 'ttl_seconds', 'INTEGER');
     ensureColumn(this.sql, 'subscriptions', 'non_expiring', 'INTEGER NOT NULL DEFAULT 0');
+    // Pull delivery columns are additive: old rows keep NULL until routed agent submission.
+    ensureColumn(this.sql, 'tasks', 'fallbacks', 'TEXT');
+    ensureColumn(this.sql, 'tasks', 'assigned_at', 'REAL');
   }
 
   fetch() {
@@ -181,7 +186,9 @@ export class TaskStore extends DurableObject {
     for (const name of ["request", "handle", "output", "artifacts"]) {
       result[name] = result[name] === null ? null : JSON.parse(result[name]);
     }
-    for (const name of ["idem", "digest", "cancel_sent", "report_digest", "report_json", "claimed_at", "completed_at"]) delete result[name];
+    // Routing handoff internals stay private to the store: neither the caller
+    // REST record nor the assigned agent's MCP snapshot may expose them.
+    for (const name of ["idem", "digest", "cancel_sent", "report_digest", "report_json", "claimed_at", "completed_at", "fallbacks", "assigned_at"]) delete result[name];
     return { ...result, result_kind: "advisory" };
   }
 
@@ -239,6 +246,7 @@ export class TaskStore extends DurableObject {
       canonicalRequest,
       usesRouting,
       isSubscribed: (candidate) => this.#liveSubscription(owner, candidate),
+      lastSeen: (candidate) => this.#presence(owner, candidate),
       denied,
       invalid,
     });
@@ -261,8 +269,12 @@ export class TaskStore extends DurableObject {
       const count = this.#activeTaskCount(owner, timestamp);
       if (count >= policy.max_active) conflict("project active task quota exhausted");
       const taskId = crypto.randomUUID();
-      this.sql.exec("INSERT INTO tasks(id,owner,idem,digest,provider,request,status,created,updated,deadline) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        taskId, owner, idempotencyKey, requestDigest, provider, body, "queued", timestamp, timestamp, timestamp + timeout);
+      const routedAgent = usesRouting && request.mode === "agent";
+      const storedFallbacks = routedAgent && Array.isArray(resolved.fallbacks) && resolved.fallbacks.length
+        ? JSON.stringify(resolved.fallbacks) : null;
+      this.sql.exec("INSERT INTO tasks(id,owner,idem,digest,provider,request,status,created,updated,deadline,fallbacks,assigned_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        taskId, owner, idempotencyKey, requestDigest, provider, body, "queued", timestamp, timestamp, timestamp + timeout,
+        storedFallbacks, routedAgent ? timestamp : null);
       this.sql.exec("INSERT INTO events(task_id,status,created) VALUES(?,?,?)", taskId, "queued", timestamp);
       return this.#record(this.#row(owner, taskId));
     });
@@ -460,6 +472,120 @@ export class TaskStore extends DurableObject {
     return false;
   }
 
+  #presence(owner, provider) {
+    const row = this.sql.exec('SELECT last_seen FROM agent_presence WHERE owner=? AND provider=?', owner, provider).toArray()[0];
+    return row ? row.last_seen : null;
+  }
+
+  // Polling records liveness only after the caller's project list has been authorized.
+  async recordAgentPresence(provider, projects, timestamp = now()) {
+    for (const owner of projects) {
+      this.sql.exec(`INSERT INTO agent_presence(owner,provider,last_seen) VALUES(?,?,?)
+        ON CONFLICT(owner,provider) DO UPDATE SET last_seen=excluded.last_seen`, owner, provider, timestamp);
+    }
+    // A late poll can make a due fallback ready; re-run the handoff pass soon.
+    await this.#wake();
+  }
+
+  // All eligible tasks across the worker's projects, oldest assignment first.
+  // A single hourly poll drains up to the requested limit instead of one task.
+  listAssignedTasks(provider, worker, projects, limit = 10) {
+    const rows = [];
+    for (const owner of projects) {
+      rows.push(...this.sql.exec(`SELECT * FROM tasks WHERE owner=? AND provider=?
+        AND json_extract(request,'$.mode')='agent' AND (
+          ((worker IS NULL AND attempt IS NULL) AND status IN ('running','outcome_unknown'))
+          OR (worker=? AND status IN ('running','cancel_requested')))
+        ORDER BY assigned_at ASC, created ASC, id ASC LIMIT ?`, owner, provider, worker, limit).toArray());
+    }
+    return rows.sort((a, b) => (a.assigned_at ?? 0) - (b.assigned_at ?? 0) || a.created - b.created || a.id.localeCompare(b.id)).slice(0, limit);
+  }
+
+  async #handoffReady(owner, provider, request, timestamp) {
+    const configured = {...(this.env.AGENT_PROVIDERS ?? {}), ...(this.env.API_PROVIDERS ?? {})};
+    const active = await this.#liveSubscription(owner, provider);
+    const [ready] = providerReadiness(provider, {
+      env: this.env,
+      configuredProviders: configured,
+      activeSubscriptions: active ? new Set([provider]) : new Set(),
+      lastSeen: this.#presence(owner, provider),
+      now: timestamp,
+    });
+    if (!ready) return false;
+    return !(requestHasImage(request) && agentCapabilities(this.env, provider).image_input === false);
+  }
+
+  async #chooseFallback(task, fallbacks, request, timestamp) {
+    for (let i = 0; i < fallbacks.length; i += 1) {
+      const fallback = fallbacks[i];
+      if (!fallback || typeof fallback.provider !== 'string' || typeof fallback.model !== 'string' ||
+          !['low', 'medium', 'high'].includes(fallback.reasoning_effort)) continue;
+      if (await this.#handoffReady(task.owner, fallback.provider, request, timestamp)) {
+        return {chosen: fallback, index: i};
+      }
+    }
+    return null;
+  }
+
+  // One transactional handoff to an already-chosen fallback. Readiness is
+  // computed by the caller before this transaction; all state changes commit
+  // together so a claim or cancellation can never interleave.
+  #applyHandoff(task, fallbacks, chosen, index, {force = false} = {}) {
+    const targetPull = usesPullPoll(this.env, chosen.provider);
+    const pollHandle = JSON.stringify({task_id: task.id, acceptance: 'poll_pending', model_verification: 'unavailable'});
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.#row(task.owner, task.id);
+      // A claim, cancellation or a second handoff wins over this stale snapshot.
+      if (row.provider !== task.provider || row.worker || row.attempt) return null;
+      if (force) {
+        // Wake rejection happens while the task is still submitting.
+        if (row.status !== 'submitting') return null;
+      } else {
+        // Timeout handoff covers unclaimed running and ambiguous-wake rows.
+        if (!['running', 'outcome_unknown'].includes(row.status)) return null;
+        if (row.assigned_at == null || now() - row.assigned_at < claimTimeoutSeconds(this.env, row.provider)) return null;
+      }
+      const remaining = fallbacks.slice(index + 1);
+      const rewritten = serialize(replaceFields(parseJson(row.request), {
+        model: nodeFrom(chosen.model),
+        reasoning_effort: nodeFrom(chosen.reasoning_effort),
+      }));
+      const at = now();
+      this.sql.exec('UPDATE tasks SET provider=?,request=?,fallbacks=?,assigned_at=?,updated=?,status=?,handle=? WHERE id=?',
+        chosen.provider, rewritten, remaining.length ? JSON.stringify(remaining) : null, at, at,
+        targetPull ? 'running' : 'queued', targetPull ? pollHandle : null, task.id);
+      this.sql.exec("INSERT INTO events(task_id,status,created) VALUES(?,?,?)", task.id, 'reassigned', at);
+      return {targetPull};
+    });
+  }
+
+  async #handoffTask(task, {timestamp, force = false} = {}) {
+    // An expired task is cancelled by the main pass; never extend it by handoff.
+    if (task.deadline <= timestamp) return null;
+    let fallbacks;
+    try { fallbacks = JSON.parse(task.fallbacks); } catch { return null; }
+    if (!Array.isArray(fallbacks) || !fallbacks.length) return null;
+    let request;
+    try { request = JSON.parse(task.request); } catch { return null; }
+    const picked = await this.#chooseFallback(task, fallbacks, request, timestamp);
+    if (!picked) return null;
+    return this.#applyHandoff(task, fallbacks, picked.chosen, picked.index, {force});
+  }
+
+  // Claim-timeout handoff is delivery-mode agnostic: any unclaimed agent task
+  // with stored fallbacks may move to the first ready fallback.
+  async #handoffUnclaimed(timestamp, onPush) {
+    const candidates = this.sql.exec(`SELECT * FROM tasks WHERE status IN ('running','outcome_unknown')
+      AND worker IS NULL AND attempt IS NULL AND fallbacks IS NOT NULL
+      AND json_extract(request,'$.mode')='agent'`).toArray();
+    for (const task of candidates) {
+      if (task.assigned_at == null) continue;
+      if (timestamp - task.assigned_at < claimTimeoutSeconds(this.env, task.provider)) continue;
+      const applied = await this.#handoffTask(task, {timestamp});
+      if (applied && !applied.targetPull) onPush();
+    }
+  }
+
   #log(fields) {
     const line = emitEventLog(fields);
     if (!this.eventLogs) this.eventLogs = [];
@@ -574,10 +700,10 @@ export class TaskStore extends DurableObject {
   async cancel(owner,taskId) {
     const record=this.ctx.storage.transactionSync(()=>{
       const row=this.#row(owner,taskId);
-      const unclaimedEvent=usesEventSubscription(this.env,row.provider)&&JSON.parse(row.request).mode==='agent'&&!row.worker&&!row.attempt;
+      const unclaimedLocal=(usesEventSubscription(this.env,row.provider)||usesPullPoll(this.env,row.provider))&&JSON.parse(row.request).mode==='agent'&&!row.worker&&!row.attempt;
       let acceptance=null;try{acceptance=row.handle?JSON.parse(row.handle).acceptance:null;}catch{}
-      // Event-pending rows cancel locally; leftover Cloud Agent handles need a stop report.
-      if(row.status==='queued'||(unclaimedEvent&&['running','cancel_requested'].includes(row.status)&&acceptance!=='agent_started'))this.#state(taskId,'cancelled');
+      // Event/poll-pending rows cancel locally; leftover Cloud Agent handles need a stop report.
+      if(row.status==='queued'||(unclaimedLocal&&['running','cancel_requested'].includes(row.status)&&acceptance!=='agent_started'))this.#state(taskId,'cancelled');
       else if(!TERMINAL.has(row.status)&&!['outcome_unknown','cancel_requested'].includes(row.status))this.#state(taskId,'cancel_requested');
       return this.get(owner,taskId);
     });
@@ -613,24 +739,31 @@ export class TaskStore extends DurableObject {
     const apiJobs=[],nativeJobs=[];
     await this.ctx.blockConcurrencyWhile(async()=>{
       const timestamp=now();
+      let handedOffToPush=false;
+      await this.#handoffUnclaimed(timestamp,()=>{handedOffToPush=true;});
       for(const candidate of this.sql.exec("SELECT * FROM tasks WHERE status IN ('queued','submitting','running') OR (status='cancel_requested' AND ((json_extract(request,'$.mode')='api' AND handle IS NULL) OR (json_extract(request,'$.mode')='agent' AND worker IS NULL AND attempt IS NULL)))").toArray()){
-        const eventDriven=usesEventSubscription(this.env,candidate.provider);
-        if(candidate.status==='cancel_requested'&&JSON.parse(candidate.request).mode==='agent'&&!eventDriven)continue;
+        const eventDriven=usesEventSubscription(this.env,candidate.provider),pullDriven=usesPullPoll(this.env,candidate.provider);
+        if(candidate.status==='cancel_requested'&&JSON.parse(candidate.request).mode==='agent'&&!eventDriven&&!pullDriven)continue;
         const active=eventDriven&&candidate.status==='queued'
           ?await this.#liveSubscription(candidate.owner,candidate.provider):false;
         this.ctx.storage.transactionSync(()=>{
           const task=this.#row(candidate.owner,candidate.id),timestamp=now();
-          const unclaimedEvent=eventDriven&&JSON.parse(task.request).mode==='agent'&&!task.worker&&!task.attempt;
-          if(task.status==='cancel_requested'&&unclaimedEvent){this.#state(task.id,'cancelled',{error:task.error});return;}
+          const unclaimedLocal=(eventDriven||pullDriven)&&JSON.parse(task.request).mode==='agent'&&!task.worker&&!task.attempt;
+          if(task.status==='cancel_requested'&&unclaimedLocal){this.#state(task.id,'cancelled',{error:task.error});return;}
           if(task.status==='submitting'||task.status==='cancel_requested'){
             if(this.apiInFlight.has(task.id)||this.nativeInFlight.has(task.id))return;
             // Crash before acceptance is unknown, never an instruction to submit a new task.
             this.#state(task.id,'outcome_unknown',{error:'acceptance_unknown'});return;
           }
-          if(task.deadline<=timestamp){this.#state(task.id,task.status==='queued'||unclaimedEvent?'cancelled':'cancel_requested',{error:task.status==='queued'?'deadline_before_submission':'deadline_exceeded'});return;}
+          if(task.deadline<=timestamp){this.#state(task.id,task.status==='queued'||unclaimedLocal?'cancelled':'cancel_requested',{error:task.status==='queued'?'deadline_before_submission':'deadline_exceeded'});return;}
           if(task.status!=='queued')return;
           this.#state(task.id,'submitting');
           if(JSON.parse(task.request).mode==='api'){this.apiInFlight.add(task.id);apiJobs.push(task);return;}
+          if(pullDriven){
+            // The worker's own poll is the only wake; no outbound call is made here.
+            this.#state(task.id,'running',{handle:JSON.stringify({task_id:task.id,acceptance:'poll_pending',model_verification:'unavailable'})});
+            return;
+          }
           if(!eventDriven){this.nativeInFlight.add(task.id);nativeJobs.push({...task,change:'requested'});return;}
           if(!active){this.#state(task.id,'failed',{error:'submission_rejected'});return;}
           // Pure durable event acceptance has no remote side effect between these writes.
@@ -683,12 +816,14 @@ export class TaskStore extends DurableObject {
         }
       });
       this.sql.exec("UPDATE native_notifications SET status='outcome_unknown' WHERE status='sending'");
-      const eventProviders=Object.keys(this.env.AGENT_PROVIDERS??{}).filter(name=>usesEventSubscription(this.env,name));
-      const excludeClause=eventProviders.length?`AND t.provider NOT IN (${eventProviders.map(()=>'?').join(',')})`:'';
+      // Event and pull providers own no outbound wake channel: their message and
+      // cancellation events are local or delivered by the worker's own poll.
+      const localProviders=Object.keys(this.env.AGENT_PROVIDERS??{}).filter(name=>usesEventSubscription(this.env,name)||usesPullPoll(this.env,name));
+      const excludeClause=localProviders.length?`AND t.provider NOT IN (${localProviders.map(()=>'?').join(',')})`:'';
       const notifications=this.sql.exec(`SELECT e.seq,e.status AS change,t.* FROM events e JOIN tasks t ON t.id=e.task_id
         LEFT JOIN native_notifications n ON n.seq=e.seq WHERE e.status IN ('message','cancel_requested')
         AND n.seq IS NULL AND json_extract(t.request,'$.mode')='agent' ${excludeClause}
-        AND t.status IN ('running','cancel_requested') ORDER BY e.seq LIMIT 100`,...eventProviders).toArray();
+        AND t.status IN ('running','cancel_requested') ORDER BY e.seq LIMIT 100`,...localProviders).toArray();
       for(const event of notifications){
         this.sql.exec("INSERT INTO native_notifications(seq,status) VALUES(?,'sending')",event.seq);
         nativeJobs.push(event);
@@ -718,9 +853,11 @@ export class TaskStore extends DurableObject {
       // recovery state at most once per second instead of rearming every 10ms.
       const scheduledAt=now();
       const taskDeadlines=this.sql.exec("SELECT id,provider,status,request,deadline FROM tasks WHERE status IN ('queued','submitting','running') OR (status='cancel_requested' AND ((json_extract(request,'$.mode')='api' AND handle IS NULL) OR (json_extract(request,'$.mode')='agent' AND worker IS NULL AND attempt IS NULL)))").toArray()
-        .filter(task=>task.status!=='cancel_requested'||JSON.parse(task.request).mode!=='agent'||usesEventSubscription(this.env,task.provider))
+        .filter(task=>task.status!=='cancel_requested'||JSON.parse(task.request).mode!=='agent'||usesEventSubscription(this.env,task.provider)||usesPullPoll(this.env,task.provider))
         .map(task=>(this.apiInFlight.has(task.id)||this.nativeInFlight.has(task.id))&&task.deadline<=scheduledAt?scheduledAt+1:task.deadline);
-      const next=[delivery,...taskDeadlines].filter(v=>v!==null);
+      const handoff=this.#nextHandoffAt(scheduledAt);
+      const next=[delivery,handoff,...taskDeadlines].filter(v=>v!==null);
+      if(handedOffToPush)next.push(scheduledAt+0.01);
       if(next.length)await this.ctx.storage.setAlarm(Math.max(Date.now()+10,Math.min(...next)*1000));
     });
     await this.#startCompletionDelivery();
@@ -737,6 +874,16 @@ export class TaskStore extends DurableObject {
         handle=await wakeAgent(this.env,task.provider,{task_id:task.id,project:task.owner,change:task.change,revision:task.revision},task.change==='requested'?task.deadline-now():30,prior);
       }catch(e){status=e.name==='SubmissionRejected'?'rejected':'outcome_unknown';}
       finally{this.nativeInFlight.delete(task.id);}
+      // A definitively rejected push wake hands off now, but only when a ready
+      // fallback exists. Ambiguous wakes stay outcome_unknown and wait for the
+      // unclaimed claim timeout instead of risking a duplicate routine run.
+      if(status==='rejected'&&task.seq===undefined&&task.change==='requested'){
+        const applied=await this.#handoffTask(task,{timestamp:now(),force:true});
+        if(applied){
+          if(!applied.targetPull)await this.#wake(Date.now()+10);
+          continue;
+        }
+      }
       this.ctx.storage.transactionSync(()=>{
         if(task.seq!==undefined){
           this.sql.exec('UPDATE native_notifications SET status=? WHERE seq=?',status,task.seq);
@@ -758,6 +905,11 @@ export class TaskStore extends DurableObject {
           {handle:handle?JSON.stringify(handle):null,error:status==='accepted'?null:status==='rejected'?'submission_rejected':'acceptance_unknown'});
       });
     }
+    // Native wakes run after the state block, so their accepted/ambiguous status
+    // was not visible when the main alarm chose its next time. Schedule the
+    // claim-timeout handoff now that those rows are durable.
+    const nextHandoff=this.#nextHandoffAt();
+    if(nextHandoff!==null)await this.#wake(Math.max(Date.now()+10,nextHandoff*1000));
     // The durable submitting transition commits before any outbound inference.
     // A crash/lost receipt is outcome_unknown and never submits a replacement.
     for(const task of apiJobs){
@@ -786,6 +938,21 @@ export class TaskStore extends DurableObject {
     if(apiJobs.length||nativeJobs.length)await this.#startCompletionDelivery();
   }
 
+  // Only future due times are rearmed here; a due task with no ready fallback
+  // waits for a new presence observation or its deadline instead of a busy loop.
+  #nextHandoffAt(timestamp = now()) {
+    let next = null;
+    for (const row of this.sql.exec(`SELECT provider,assigned_at FROM tasks WHERE status IN ('running','outcome_unknown')
+      AND worker IS NULL AND attempt IS NULL AND fallbacks IS NOT NULL
+      AND json_extract(request,'$.mode')='agent'`).toArray()) {
+      if (row.assigned_at == null) continue;
+      const due = row.assigned_at + claimTimeoutSeconds(this.env, row.provider);
+      if (due <= timestamp) continue;
+      if (next === null || due < next) next = due;
+    }
+    return next;
+  }
+
   #nextAlarmAt(minDelayMs = 10) {
     const hasImmediateTask = this.sql.exec("SELECT 1 FROM tasks WHERE status IN ('queued','submitting','cancel_requested') LIMIT 1").toArray().length > 0;
     const eventProviders = this.#eventProviders();
@@ -808,7 +975,8 @@ export class TaskStore extends DurableObject {
     const delivery = this.sql.exec("SELECT MIN(next_attempt) AS n FROM event_deliveries WHERE status='pending'").one().n;
     const completion = this.completions.nextAttempt();
     const deadline = this.sql.exec("SELECT MIN(deadline) AS d FROM tasks WHERE status IN ('queued','submitting','running') OR (status='cancel_requested' AND ((json_extract(request,'$.mode')='api' AND handle IS NULL) OR (json_extract(request,'$.mode')='agent' AND worker IS NULL AND attempt IS NULL)))").one().d;
-    const candidates = [delivery, completion, deadline].filter((v) => v !== null);
+    const handoff = this.#nextHandoffAt();
+    const candidates = [delivery, completion, deadline, handoff].filter((v) => v !== null);
     if (!candidates.length) return null;
     return Math.max(Date.now() + minDelayMs, Math.min(...candidates) * 1000);
   }
@@ -853,6 +1021,7 @@ export class TaskStore extends DurableObject {
           subscriptions: this.sql.exec("SELECT * FROM subscriptions ORDER BY created ASC, id ASC").toArray(),
           event_deliveries: this.sql.exec("SELECT * FROM event_deliveries ORDER BY seq ASC, subscription ASC").toArray(),
           completion_deliveries: this.sql.exec("SELECT * FROM completion_deliveries ORDER BY seq ASC, route ASC").toArray(),
+          agent_presence: this.sql.exec("SELECT * FROM agent_presence ORDER BY owner ASC, provider ASC").toArray(),
           task_metadata_cursor_key: cursorRows,
         },
       };
@@ -868,24 +1037,24 @@ export class TaskStore extends DurableObject {
     let nextAlarmAt = null;
     await this.ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.transactionSync(() => {
-        const existing = this.sql.exec("SELECT (SELECT COUNT(*) FROM tasks) + (SELECT COUNT(*) FROM events) + (SELECT COUNT(*) FROM subscriptions) + (SELECT COUNT(*) FROM muse_polls) + (SELECT COUNT(*) FROM completion_deliveries) AS n").one().n;
+        const existing = this.sql.exec("SELECT (SELECT COUNT(*) FROM tasks) + (SELECT COUNT(*) FROM events) + (SELECT COUNT(*) FROM subscriptions) + (SELECT COUNT(*) FROM muse_polls) + (SELECT COUNT(*) FROM completion_deliveries) + (SELECT COUNT(*) FROM agent_presence) AS n").one().n;
         if (existing > 0 && !replace) {
           throw Object.assign(new Error("target store is not empty"), { name: "Conflict" });
         }
         if (replace) {
-          for (const table of ["completion_deliveries", "event_deliveries", "subscriptions", "muse_polls", "messages", "native_notifications", "events", "tasks", "task_metadata_cursor_key"]) {
+          for (const table of ["completion_deliveries", "event_deliveries", "subscriptions", "muse_polls", "messages", "native_notifications", "agent_presence", "events", "tasks", "task_metadata_cursor_key"]) {
             this.sql.exec(`DELETE FROM ${table}`);
           }
         }
         const t = snapshot.tables;
         for (const r of t.tasks ?? []) {
           this.sql.exec(
-            `INSERT INTO tasks(id,owner,idem,digest,provider,request,status,handle,output,artifacts,error,created,updated,deadline,cancel_sent,worker,attempt,revision,report_digest,report_json,claimed_at,completed_at)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            `INSERT INTO tasks(id,owner,idem,digest,provider,request,status,handle,output,artifacts,error,created,updated,deadline,cancel_sent,worker,attempt,revision,report_digest,report_json,fallbacks,assigned_at,claimed_at,completed_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
             r.id, r.owner, r.idem, r.digest, r.provider, r.request, r.status, r.handle ?? null, r.output ?? null,
             r.artifacts ?? "[]", r.error ?? null, r.created, r.updated, r.deadline, r.cancel_sent ?? 0,
             r.worker ?? null, r.attempt ?? null, r.revision ?? 1, r.report_digest ?? null, r.report_json ?? null,
-            r.claimed_at ?? null, r.completed_at ?? null,
+            r.fallbacks ?? null, r.assigned_at ?? null, r.claimed_at ?? null, r.completed_at ?? null,
           );
         }
         for (const r of t.events ?? []) {
@@ -905,6 +1074,9 @@ export class TaskStore extends DurableObject {
         }
         for (const r of t.muse_polls ?? []) {
           this.sql.exec("INSERT INTO muse_polls(owner,identity_json,seen) VALUES(?,?,?)", r.owner, r.identity_json, r.seen);
+        }
+        for (const r of t.agent_presence ?? []) {
+          this.sql.exec("INSERT INTO agent_presence(owner,provider,last_seen) VALUES(?,?,?)", r.owner, r.provider, r.last_seen);
         }
         for (const r of t.subscriptions ?? []) {
           this.sql.exec(

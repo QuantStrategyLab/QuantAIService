@@ -27,6 +27,34 @@ _API_PROVIDERS = {
     'anthropic_api': (AnthropicAPIProvider, 4096, 90),
 }
 
+_PULL_PROVIDER_TYPES = frozenset({'claudeduet', 'gemini_spark'})
+_PULL_KEYS = frozenset({'type', 'enabled', 'poll', 'capabilities'})
+_POLL_KEYS = frozenset({'claim_timeout_seconds', 'stale_after_seconds'})
+_POLL_BOUNDS = {'claim_timeout_seconds': (60, 86400), 'stale_after_seconds': (60, 604800)}
+
+
+def _validate_pull_provider(item):
+    """Validate pull-poll registration fields; Python never runs the adapter."""
+    if 'url' in item or 'key_env' in item:
+        raise ValueError('pull_poll providers cannot set url or key_env')
+    if set(item) - _PULL_KEYS:
+        raise ValueError('unknown pull_poll provider fields')
+    poll = item.get('poll', {})
+    if not isinstance(poll, dict) or set(poll) - _POLL_KEYS:
+        raise ValueError('unknown poll fields')
+    for name, (low, high) in _POLL_BOUNDS.items():
+        if name in poll:
+            value = poll[name]
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f'invalid poll.{name}')
+    capabilities = item.get('capabilities', {})
+    if not isinstance(capabilities, dict) or set(capabilities) - {'image_input'}:
+        raise ValueError('unknown capabilities fields')
+    if 'image_input' in capabilities and type(capabilities['image_input']) is not bool:
+        raise ValueError('capabilities.image_input must be a boolean')
+    if item.get('enabled') is True:
+        raise ValueError('pull_poll agents are served by the Cloudflare Worker only')
+
 
 def validate_configuration(config):
     """Validate startup configuration without state, network or credential reads."""
@@ -81,10 +109,9 @@ def validate_configuration(config):
             # A synthetic key validates static constructor arguments only.
             provider_class = ClaudeRoutineProvider if kind == 'claude_routine' else GrokWebhookProvider
             provider_class(item['url'], 'configuration-check', config['resource'])
-        elif kind == 'claudeduet':
-            # Duet is not Claude Code Routines; no verified invocation protocol yet.
-            if item.get('enabled') is True:
-                raise ValueError('Claude Duet invocation is not configured')
+        elif kind in _PULL_PROVIDER_TYPES:
+            # Pull-poll agents add the Worker as an MCP connector; Python rejects enablement.
+            _validate_pull_provider(item)
         elif kind == 'muse':
             if item.get('enabled') is not True:
                 continue
@@ -236,7 +263,7 @@ def build_application(config, *, github_key_loader=None, github_transport=None):
             key = srv.os.environ.get(item['key_env'])
             provider_class = ClaudeRoutineProvider if item['type'] == 'claude_routine' else GrokWebhookProvider
             providers[name] = provider_class(item['url'], key, config['resource'])
-        elif item['type'] == 'claudeduet':
+        elif item['type'] in _PULL_PROVIDER_TYPES:
             # validate_configuration rejects enablement before reading credentials.
             continue
         elif item['type'] == 'muse':

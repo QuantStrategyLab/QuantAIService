@@ -8,9 +8,57 @@ const CLAUDE_ROUTINE_PATH = /^\/v1\/claude_code\/routines\/trig_[A-Za-z0-9]+\/fi
 const rejected = (message = 'agent trigger rejected') => {
   throw Object.assign(new Error(message), {name: 'SubmissionRejected'});
 };
+const invalid = (message) => {
+  throw Object.assign(new Error(message), {name: 'ValueError'});
+};
 
 const hasTriggerURL = (item) => typeof item?.url === 'string' && item.url.length > 0;
 const EVENT_SLOTS = new Set(['dot', 'muse']);
+const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+export const POLL_DEFAULTS = Object.freeze({claim_timeout_seconds: 7200, stale_after_seconds: 10800});
+export const PUSH_CLAIM_TIMEOUT_DEFAULT = 900;
+const PULL_CONFIG_KEYS = new Set(['type', 'enabled', 'poll', 'capabilities']);
+const POLL_KEYS = new Set(['claim_timeout_seconds', 'stale_after_seconds']);
+const CAPABILITY_KEYS = new Set(['image_input']);
+
+// Pull workers have no inbound channel: presence is recorded when the worker polls.
+function pullReadiness(item, {lastSeen, now = Date.now() / 1000}) {
+  if (item.enabled !== true) return [false, 'disabled'];
+  const {stale_after_seconds: staleAfter} = pollConfiguration(item);
+  if (typeof lastSeen !== 'number' || !Number.isFinite(lastSeen) || now - lastSeen > staleAfter) {
+    return [false, 'stale'];
+  }
+  return [true, 'ready'];
+}
+
+export function pollConfiguration(item) {
+  const poll = object(item?.poll) ? item.poll : {};
+  return {
+    claim_timeout_seconds: poll.claim_timeout_seconds ?? POLL_DEFAULTS.claim_timeout_seconds,
+    stale_after_seconds: poll.stale_after_seconds ?? POLL_DEFAULTS.stale_after_seconds,
+  };
+}
+
+export function usesPullPoll(env, name) {
+  return agentDeliveryMode(env, name) === 'pull_poll';
+}
+
+// One claim-timeout source for both delivery modes. Pull providers keep their
+// poll block; push providers may set a top-level timeout without a poll block.
+export function claimTimeoutSeconds(env, name) {
+  const item = env?.AGENT_PROVIDERS?.[name];
+  if (!object(item)) return PUSH_CLAIM_TIMEOUT_DEFAULT;
+  if (usesPullPoll(env, name)) return pollConfiguration(item).claim_timeout_seconds;
+  return item.claim_timeout_seconds ?? PUSH_CLAIM_TIMEOUT_DEFAULT;
+}
+
+export function agentCapabilities(env, name) {
+  const item = env?.AGENT_PROVIDERS?.[name];
+  const adapter = object(item) ? AGENT_ADAPTERS[item.type] : null;
+  // Undeclared adapters keep legacy behaviour: null means "not declared".
+  return adapter?.capabilities ? adapter.capabilities(item) : {image_input: null, write_needs_human: false};
+}
 
 const AGENT_ADAPTERS = Object.freeze(Object.assign(Object.create(null), {
   dot_events: {
@@ -62,8 +110,18 @@ const AGENT_ADAPTERS = Object.freeze(Object.assign(Object.create(null), {
   },
   claudeduet: {
     supportsEventSubscription: false,
-    deliveryMode: () => 'unavailable',
-    readiness: () => [false, 'unavailable'],
+    deliveryMode: () => 'pull_poll',
+    readiness: (_name, item, {lastSeen, now}) => pullReadiness(item, {lastSeen, now}),
+    capabilities: (item) => ({image_input: item.capabilities?.image_input === true, write_needs_human: false}),
+    acceptance: 'poll_pending',
+  },
+  gemini_spark: {
+    supportsEventSubscription: false,
+    deliveryMode: () => 'pull_poll',
+    readiness: (_name, item, {lastSeen, now}) => pullReadiness(item, {lastSeen, now}),
+    // Spark requires a manual confirmation for every write tool call.
+    capabilities: (item) => ({image_input: item.capabilities?.image_input === true, write_needs_human: true}),
+    acceptance: 'poll_pending',
   },
 }));
 
@@ -114,11 +172,61 @@ export function validateAgentTrigger(env, name) {
   return {mode, type: item.type, url: url.href, key};
 }
 
-export function agentReadiness(name, item, {env = {}, hasLiveSubscription = false} = {}) {
+export function agentReadiness(name, item, {env = {}, hasLiveSubscription = false, lastSeen = null, now} = {}) {
   if (!item || typeof item !== 'object') return [false, 'not_configured'];
   const adapter = AGENT_ADAPTERS[item.type];
   if (!adapter) return [false, 'unsupported'];
-  return adapter.readiness(name, item, {env, hasLiveSubscription});
+  return adapter.readiness(name, item, {env, hasLiveSubscription, lastSeen, now});
+}
+
+// Pull adapters have no outbound trigger, so their static config is validated
+// here rather than at call time: unknown keys and stale trigger fields fail closed.
+export function validateAgentProviders(env) {
+  const configured = env?.AGENT_PROVIDERS;
+  if (configured == null) return;
+  if (!object(configured)) invalid('agent providers must be an object');
+  for (const item of Object.values(configured)) {
+    if (!object(item)) invalid('agent provider must be an object');
+    const pullPoll = AGENT_ADAPTERS[item.type]?.deliveryMode('', item) === 'pull_poll';
+    if (!pullPoll) {
+      // Push adapters keep their existing behaviour; the optional claim timeout
+      // is the only handoff setting they share with pull adapters.
+      if (Object.hasOwn(item, 'claim_timeout_seconds')) {
+        const timeout = item.claim_timeout_seconds;
+        if (!Number.isSafeInteger(timeout) || timeout < 60 || timeout > 86400) {
+          invalid('invalid claim_timeout_seconds');
+        }
+      }
+      continue;
+    }
+    if (Object.hasOwn(item, 'url') || Object.hasOwn(item, 'key_env')) {
+      invalid('pull_poll providers cannot set url or key_env');
+    }
+    if (Object.keys(item).some((key) => !PULL_CONFIG_KEYS.has(key))) {
+      invalid('unknown pull_poll provider fields');
+    }
+    if (Object.hasOwn(item, 'poll')) {
+      if (!object(item.poll) || Object.keys(item.poll).some((key) => !POLL_KEYS.has(key))) {
+        invalid('unknown poll fields');
+      }
+      for (const [key, min, max] of [
+        ['claim_timeout_seconds', 60, 86400],
+        ['stale_after_seconds', 60, 604800],
+      ]) {
+        if (!Object.hasOwn(item.poll, key)) continue;
+        const value = item.poll[key];
+        if (!Number.isSafeInteger(value) || value < min || value > max) invalid(`invalid poll.${key}`);
+      }
+    }
+    if (Object.hasOwn(item, 'capabilities')) {
+      if (!object(item.capabilities) || Object.keys(item.capabilities).some((key) => !CAPABILITY_KEYS.has(key))) {
+        invalid('unknown capabilities fields');
+      }
+      if (Object.hasOwn(item.capabilities, 'image_input') && typeof item.capabilities.image_input !== 'boolean') {
+        invalid('capabilities.image_input must be a boolean');
+      }
+    }
+  }
 }
 
 function buildWakeRequest(config, envelope) {

@@ -5,8 +5,8 @@ import {apiConfiguration,apiModelCandidates,executeAPI,matchesModel,parsePolicyM
 import {valueOf} from '../src/canonical.mjs';
 import {loadProjectPolicies} from '../src/policies.mjs';
 import {resolveTaskSubmission} from '../src/task-admission.mjs';
-import {agentDeliveryMode,agentReadiness,eventSubscriptionProviders,supportsEventSubscriptionType} from '../src/agent-adapters.mjs';
-import {configuredProviderMode,decideRoute,maskProject,providerReadiness,resolveComplexity,resolveScenarioMode,validateRoutingConfig} from '../src/routing.mjs';
+import {agentCapabilities,agentDeliveryMode,agentReadiness,claimTimeoutSeconds,eventSubscriptionProviders,pollConfiguration,supportsEventSubscriptionType,usesPullPoll,validateAgentProviders} from '../src/agent-adapters.mjs';
+import {configuredProviderMode,decideRoute,maskProject,providerReadiness,requestHasImage,resolveComplexity,resolveScenarioMode,validateRoutingConfig} from '../src/routing.mjs';
 
 // Quant-shaped fixtures (not Personal example_* / gemini-text catalogs).
 const TIERS={
@@ -511,6 +511,90 @@ test('agent adapter lookups guard prototype keys and activeSubscriptions support
   assert.deepEqual(providerReadiness('dot', {configuredProviders, activeSubscriptions: new Map([['dot', false]])}), [false, 'no_subscription']);
   assert.deepEqual(providerReadiness('dot', {configuredProviders, activeSubscriptions: {dot: true}}), [true, 'ready']);
   assert.deepEqual(providerReadiness('toString', {configuredProviders, activeSubscriptions: {}}), [false, 'no_subscription']);
+});
+
+test('pull_poll adapters expose capabilities and validate their static configuration', () => {
+  const env = {AGENT_PROVIDERS: {
+    duet: {type: 'claudeduet', enabled: true, poll: {claim_timeout_seconds: 60, stale_after_seconds: 60},
+      capabilities: {image_input: true}},
+    spark: {type: 'gemini_spark', enabled: true},
+    push: {type: 'grok_webhook', enabled: true},
+  }};
+  assert.equal(usesPullPoll(env, 'duet'), true);
+  assert.equal(usesPullPoll(env, 'spark'), true);
+  assert.equal(usesPullPoll(env, 'push'), false);
+  assert.deepEqual(agentCapabilities(env, 'duet'), {image_input: true, write_needs_human: false});
+  assert.deepEqual(agentCapabilities(env, 'spark'), {image_input: false, write_needs_human: true});
+  assert.deepEqual(agentCapabilities(env, 'push'), {image_input: null, write_needs_human: false});
+  assert.deepEqual(pollConfiguration(env.AGENT_PROVIDERS.duet), {claim_timeout_seconds: 60, stale_after_seconds: 60});
+  assert.deepEqual(pollConfiguration(env.AGENT_PROVIDERS.spark), {claim_timeout_seconds: 7200, stale_after_seconds: 10800});
+  assert.equal(claimTimeoutSeconds(env, 'duet'), 60);
+  assert.equal(claimTimeoutSeconds(env, 'spark'), 7200);
+  assert.equal(claimTimeoutSeconds(env, 'push'), 900);
+  assert.equal(claimTimeoutSeconds({AGENT_PROVIDERS: {push: {type: 'grok_webhook', enabled: true, claim_timeout_seconds: 60}}}, 'push'), 60);
+  assert.equal(claimTimeoutSeconds({}, 'absent'), 900);
+  const readiness = (name, lastSeen, at) => providerReadiness(name, {env, configuredProviders: env.AGENT_PROVIDERS, lastSeen, now: at});
+  assert.deepEqual(readiness('duet', 100, 150), [true, 'ready']);
+  assert.deepEqual(readiness('duet', 89, 150), [false, 'stale']);
+  assert.deepEqual(readiness('duet', null, 150), [false, 'stale']);
+  assert.deepEqual(providerReadiness('duet', {env, configuredProviders: {duet: {type: 'claudeduet', enabled: false}}, lastSeen: 150, now: 150}), [false, 'disabled']);
+  validateAgentProviders(env);
+  // Push adapters keep their permissive legacy keys and gain one handoff setting.
+  validateAgentProviders({AGENT_PROVIDERS: {g: {type: 'grok_webhook', enabled: false, url: 'https://example.test/x', key_env: 'K', legacy: true}}});
+  validateAgentProviders({AGENT_PROVIDERS: {g: {type: 'grok_webhook', enabled: true, claim_timeout_seconds: 60}}});
+  for (const value of [59, 86401, 1.5, '60']) {
+    assert.throws(
+      () => validateAgentProviders({AGENT_PROVIDERS: {g: {type: 'grok_webhook', enabled: false, claim_timeout_seconds: value}}}),
+      /invalid claim_timeout_seconds/,
+    );
+  }
+  const rejects = (item, pattern) => assert.throws(() => validateAgentProviders({AGENT_PROVIDERS: {pull: item}}), pattern);
+  rejects({type: 'claudeduet', enabled: false, url: 'https://example.test/x'}, /url or key_env/);
+  rejects({type: 'gemini_spark', enabled: false, key_env: 'K'}, /url or key_env/);
+  rejects({type: 'claudeduet', enabled: false, trigger: 'x'}, /unknown pull_poll/);
+  rejects({type: 'claudeduet', enabled: false, poll: {claim_timeout_seconds: 59}}, /invalid poll.claim_timeout_seconds/);
+  rejects({type: 'claudeduet', enabled: false, poll: {claim_timeout_seconds: 86401}}, /invalid poll.claim_timeout_seconds/);
+  rejects({type: 'claudeduet', enabled: false, poll: {stale_after_seconds: 604801}}, /invalid poll.stale_after_seconds/);
+  rejects({type: 'claudeduet', enabled: false, poll: {unknown: 1}}, /unknown poll fields/);
+  rejects({type: 'claudeduet', enabled: false, capabilities: {image_input: 'yes'}}, /boolean/);
+  assert.equal(requestHasImage({materials: [{mime_type: 'image/png'}]}), true);
+  assert.equal(requestHasImage({materials: [{text: 'plain'}]}), false);
+});
+
+test('decideRoute filters image capability and stores ordered readiness-independent fallbacks', () => {
+  const tier = {claudeduet: {model: 'duet-model', reasoning_effort: 'low'}, spark: {model: 'spark-model', reasoning_effort: 'low'}};
+  const pullRouting = validateRoutingConfig({
+    schema_version: 'task.routing.v1',
+    scenarios: {pull_review: {mode: 'agent', providers: ['claudeduet', 'spark'], matching: {default_complexity: 'simple'}}},
+    complexity_tiers: {simple: tier, standard: tier, complex: tier},
+    heuristics: {size_simple_max: 1500, size_standard: 4000, size_complex: 50000, image_complex_size: 20000, materials_complex_count: 8},
+  });
+  const capabilities = name => name === 'claudeduet' ? {image_input: false} : {image_input: true};
+  const request = {mode: 'agent', scenario: 'pull_review', objective: 'pull task', materials: [], output_schema: {}};
+  const image = decideRoute(pullRouting, {...request, materials: [{type: 'image', mime_type: 'image/png'}]}, {
+    project: 'Org/Repo', providerReady: () => [true, 'ready'], providerCapabilities: capabilities, log: {info(){}},
+  });
+  assert.equal(image.provider, 'spark');
+  assert.match(image.reason, /skip:claudeduet:no_image_input/);
+  assert.deepEqual(image.fallbacks, []);
+  const fallback = decideRoute(pullRouting, request, {
+    project: 'Org/Repo',
+    providerReady: name => name === 'claudeduet' ? [true, 'ready'] : [false, 'stale'],
+    providerCapabilities: capabilities,
+    log: {info(){}},
+  });
+  assert.equal(fallback.provider, 'claudeduet');
+  assert.deepEqual(fallback.fallbacks, [{provider: 'spark', model: 'spark-model', reasoning_effort: 'low'}]);
+  // Fallbacks ignore readiness, including entry-level trigger/credential checks.
+  const disabledFallback = decideRoute(pullRouting, request, {
+    project: 'Org/Repo',
+    providerReady: () => [true, 'ready'],
+    entryReady: name => name === 'spark' ? [false, 'native_not_executable'] : [true, 'ready'],
+    providerCapabilities: capabilities,
+    log: {info(){}},
+  });
+  assert.equal(disabledFallback.provider, 'claudeduet');
+  assert.deepEqual(disabledFallback.fallbacks, [{provider: 'spark', model: 'spark-model', reasoning_effort: 'low'}]);
 });
 
 test('loadProjectPolicies merges defaults, shards, and expands policy model allowlists', () => {
