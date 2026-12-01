@@ -9,7 +9,7 @@ import {
   validateAgentTrigger,
 } from './agent-adapters.mjs';
 import {nodeFrom, parseJson, replaceFields, serialize} from './canonical.mjs';
-import {configuredProviderMode, decideRoute, providerReadiness} from './routing.mjs';
+import {configuredProviderMode, decideRoute, providerReadiness, requestHasImage} from './routing.mjs';
 
 export async function resolveTaskSubmission({
   env,
@@ -159,6 +159,11 @@ export async function resolveTaskSubmission({
         denied('execution mode is unavailable');
       }
     }
+  }
+  // Direct (non-scenario) submissions bypass decideRoute's capability filter.
+  if (resolvedRequest.mode === 'agent' && requestHasImage(resolvedRequest) &&
+      agentCapabilities(env, provider).image_input === false) {
+    denied('provider does not accept image input');
   }
   if (!policy.models[provider]?.includes(resolvedRequest.model)) denied('model is not admitted');
 

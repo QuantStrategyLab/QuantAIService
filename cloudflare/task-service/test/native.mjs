@@ -593,6 +593,7 @@ try{
   policy.PROJECT_POLICIES[project].providers['agent:badroutine']='badroutine';
   policy.PROJECT_CONTEXTS[projectId].providers.push('badroutine');
   policy.PROJECT_POLICIES[project].providers['agent:spark']='spark';
+  policy.PROJECT_POLICIES[project].providers['agent:claudeduet']='claudeduet';
   policy.PROJECT_POLICIES[project].max_active=60;
   const tier={badroutine:{model:'configured-bot',reasoning_effort:'low'},claudeduet:{model:'duet-model',reasoning_effort:'low'},spark:{model:'spark-model',reasoning_effort:'low'},grok:{model:'configured-bot',reasoning_effort:'low'},dot:{model:'configured-dot',reasoning_effort:'low'}};
   policy.PROJECT_POLICIES[project].routing={schema_version:'task.routing.v1',
@@ -840,6 +841,18 @@ try{
   assert.equal(after.provider,'spark');
   assert.ok(!(await worker.eventStatuses(project,task.id)).includes('reassigned'));
   await worker.clearPresence(project,'spark');
+ });
+ await test('image inputs never reach a provider declared without image_input',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  const image=[{type:'image',mime_type:'image/png',data:'iVBORw0KGgo='}];
+  const direct=await request('/v1/tasks',{method:'POST',headers:{...auth(tokens.caller),'Idempotency-Key':'direct-duet-image'},body:JSON.stringify({mode:'agent',profile:'claudeduet',model:'duet-model',objective:'Direct image',materials:image,output_schema:{type:'object'}})});
+  assert.equal(direct.status,403,await direct.clone().text());
+  const task=await submit('duet-text-then-image',{scenario:'pull_handoff',objective:'Text only',materials:[],output_schema:{type:'object'}});
+  const running=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.status==='running'?row:null;});
+  assert.equal(running.provider,'claudeduet');
+  const added=await request('/v1/tasks/'+task.id+'/messages',{method:'POST',headers:{...auth(tokens.caller),'Idempotency-Key':'duet-image-message'},body:JSON.stringify({text:'see image',materials:image})});
+  assert.equal(added.status,400,await added.clone().text());
  });
  await test('ambiguous push wake waits for the claim timeout before handoff',async()=>{
   const nowSec=()=>Date.now()/1000;

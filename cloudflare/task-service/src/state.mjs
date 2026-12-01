@@ -418,6 +418,9 @@ export class TaskStore extends DurableObject {
         if (old.body !== canonicalMessage) conflict("message key binds different content");
       } else {
         if (TERMINAL.has(row.status) || row.status === "cancel_requested" || JSON.parse(row.request).mode !== "agent") conflict("task does not accept follow-ups");
+        if (requestHasImage({materials: message.materials ?? []}) && agentCapabilities(this.env, row.provider).image_input === false) {
+          invalid("task provider does not accept image input");
+        }
         const timestamp = now();
         this.sql.exec("INSERT INTO messages(task_id,idem,body,revision,created) VALUES(?,?,?,?,?)", taskId, idempotencyKey, canonicalMessage, row.revision + 1, timestamp);
         this.sql.exec("UPDATE tasks SET revision=?,updated=? WHERE id=?", row.revision + 1, timestamp, taskId);
