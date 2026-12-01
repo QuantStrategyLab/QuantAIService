@@ -34,11 +34,11 @@ Python validates the document, inherits category defaults, and runs scenario rou
 
 | Scenario | Category | Mode | Providers | Matching hints (examples) |
 | --- | --- | --- | --- | --- |
-| `pr_code_review` | quant_review | agent | muse | pull-request, code-review, architecture-audit |
-| `strategy_backtest_review` | quant_review | agent | muse | strategy-backtest, backtest-review |
-| `strategy_research_summary` | quant_research | auto | openai, claude, gemini, muse | research-summary, strategy-brief, portfolio-note |
-| `reconciliation_anomaly` | quant_ops | agent | muse | recon-diff, ops-anomaly, ledger-mismatch |
-| `signal_context` | quant_signals | auto | openai, claude, gemini, muse | signal-context, feature-note |
+| `pr_code_review` | quant_review | agent | clauderoutine, claudeduet | pull-request, code-review, architecture-audit |
+| `strategy_backtest_review` | quant_review | agent | clauderoutine, claudeduet | strategy-backtest, backtest-review |
+| `strategy_research_summary` | quant_research | auto | openai, claude, gemini, clauderoutine, claudeduet | research-summary, strategy-brief, portfolio-note |
+| `reconciliation_anomaly` | quant_ops | agent | clauderoutine, claudeduet | recon-diff, ops-anomaly, ledger-mismatch |
+| `signal_context` | quant_signals | auto | openai, claude, gemini, clauderoutine, claudeduet | signal-context, feature-note |
 | `report_audit` | quant_notify | api | openai, claude, gemini | report-audit, audit-summary |
 | `document_translation` | quant_notify | api | openai, claude, gemini | document-translation, translate |
 | `quick_notification` | quant_notify | api | openai, claude, gemini | short-alert, status-ping |
@@ -57,20 +57,20 @@ mode using their own frozen evidence pipeline.
 
 Execution modes resolve cleanly per scenario and complexity tier:
 
-- **`agent` scenarios** (`pr_code_review`, `strategy_backtest_review`, `reconciliation_anomaly`): route exclusively to Muse (`muse`). Other agent slots (`grokbot`, `claudeduet`, `dot`) remain disabled in configuration while keeping the adapter framework intact.
-- **`api` scenarios** (`quick_notification`, `report_audit`, `document_translation`): route through `openai` (`openai_api`), `claude` (`anthropic_api`), and `gemini` (`gemini_api`) according to preference order. When `tier_models` is set on an API provider, Python and Worker runtimes verify candidate model availability with provider credentials and accept exact or provider-dated snapshots. See [`config/api-tier-models.json`](../config/api-tier-models.json) and `scripts/refresh_api_models.py` for pricing-bounded tier roster updates.
-- **`auto` scenarios** (`strategy_research_summary`, `signal_context`): accept omitted or `"auto"` `mode` at submit time (with optional `mode_by_tier`); `simple` and `standard` tiers select an `api` backend, while `complex` payloads escalate to `muse` (`agent`).
+- **`agent` scenarios** (`pr_code_review`, `strategy_backtest_review`, `reconciliation_anomaly`): route to `clauderoutine` (push, seconds latency) first, then `claudeduet` (pull, hourly) as the ordered fallback. `muse`, `grokbot`, `gemini_spark`, and `dot` remain registered but disabled and are not listed in any scenario; Spark requires a manual confirmation for every write tool call, so it cannot run unattended.
+- **`api` scenarios** (`quick_notification`, `report_audit`, `document_translation`): route through `openai` (`openai_api`), `claude` (`anthropic_api`), and `gemini` (`gemini_api`) according to preference order; they never list agent providers. When `tier_models` is set on an API provider, Python and Worker runtimes verify candidate model availability with provider credentials and accept exact or provider-dated snapshots. See [`config/api-tier-models.json`](../config/api-tier-models.json) and `scripts/refresh_api_models.py` for pricing-bounded tier roster updates.
+- **`auto` scenarios** (`strategy_research_summary`, `signal_context`): accept omitted or `"auto"` `mode` at submit time (with optional `mode_by_tier`); `simple` and `standard` tiers select an `api` backend, while `complex` payloads escalate to the agent chain (`clauderoutine`, then `claudeduet`).
 
 ## Complexity tier table
 
 | Tier | Provider | Model (example alias) | Reasoning effort |
 | --- | --- | --- | --- |
-| simple | muse / openai / claude / gemini | `configured-muse-fast` / `CONFIGURE_APPROVED_*` / `configured-api` | low |
-| standard | muse / openai / claude / gemini | `configured-muse` / `CONFIGURE_APPROVED_*` / `configured-api` | medium |
-| complex | muse / openai / claude / gemini | `configured-muse-strong` / `CONFIGURE_APPROVED_*` / `configured-api` | high |
+| simple | clauderoutine / claudeduet / openai / claude / gemini | `configured-agent-fast` / `CONFIGURE_APPROVED_*` / `configured-api` | low |
+| standard | clauderoutine / claudeduet / openai / claude / gemini | `configured-agent` / `CONFIGURE_APPROVED_*` / `configured-api` | medium |
+| complex | clauderoutine / claudeduet / openai / claude / gemini | `configured-agent-strong` / `CONFIGURE_APPROVED_*` / `configured-api` | high |
 
 `pr_code_review` sets `tier_overrides.complex` to the strong models explicitly
-(including `muse`). Aliases are synthetic; production names stay in private
+(including `clauderoutine`). Aliases are synthetic; production names stay in private
 `models` allowlists. Real account ids never appear in the registry; diagnostics
 mask account-like tokens.
 
@@ -103,8 +103,7 @@ No Python scenario table update is required.
 
 ## Readiness and operations
 
-Unready providers (and providers whose mode disagrees with the resolved tier mode) are skipped at submit; if none remain, submit is denied.
-Muse requires a live subscription or an eligible polling worker. Set the API provider and approved model for the selected runtime.
+Unready providers (and providers whose mode disagrees with the resolved tier mode) are skipped at submit; if none remain, submit is denied. `clauderoutine` needs an enabled Routine endpoint with a bound Secret; `claudeduet` needs a recent `list_assigned_tasks` poll within `poll.stale_after_seconds`, otherwise it is stale. `muse`, `grokbot`, `gemini_spark`, and `dot` stay disabled in the examples. Set the API provider and approved model for the selected runtime.
 
 Worker routing unit tests under `cloudflare/task-service/test/routing.mjs` use
 Quant scenario ids (`quick_notification`, `pr_code_review`, …), not Personal’s

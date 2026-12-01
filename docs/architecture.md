@@ -1,6 +1,11 @@
 # AI Gateway Architecture
 
 > **Historical V1 reference.** The former gateway components and Analyze/Execute/Review routes below are preserved for interpreting V1 integrations. They are not the current V2 task API or connection guide. Start with the [documentation index](README.md) and [independent runtime overview](runtime-baseline.md). No current deployment or authority is established by this page.
+>
+> Current task-service agent delivery is separate from this V1 gateway: agent
+> scenarios use `clauderoutine` (push) first and `claudeduet` (pull fallback),
+> while `muse`, `grokbot`, `gemini_spark`, and `dot` stay registered but
+> disabled. See [agent providers](agent-providers.md).
 
 ## Overview
 
