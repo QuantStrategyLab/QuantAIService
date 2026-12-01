@@ -17,35 +17,80 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class NamedAgentTests(unittest.TestCase):
-    def test_default_configuration_uses_muse_only_for_agent_tasks(self):
+    def test_default_configuration_uses_clauderoutine_and_duet_for_agent_tasks(self):
         config = json.loads((ROOT / 'config/quant.example.json').read_text())
         validate_configuration({**config, 'enabled': True})
         self.assertEqual(
             set(config['providers']),
-            {'muse', 'grokbot', 'claudeduet', 'dot', 'openai', 'claude', 'gemini', 'chatgpt-plan'},
+            {'clauderoutine', 'claudeduet', 'spark', 'muse', 'grokbot', 'dot',
+             'openai', 'claude', 'gemini', 'chatgpt-plan'},
         )
-        self.assertTrue(config['providers']['muse']['enabled'])
-        for dormant in ('grokbot', 'claudeduet', 'dot'):
+        routine = config['providers']['clauderoutine']
+        self.assertEqual(routine['type'], 'claude_routine')
+        self.assertTrue(routine['enabled'])
+        self.assertEqual(routine['url'],
+                         'https://api.anthropic.com/v1/claude_code/routines/trig_CONFIGURE/fire')
+        self.assertEqual(routine['key_env'], 'AI_SERVICE_CLAUDE_ROUTINE_KEY')
+        # Python rejects enabled pull providers; the Worker example enables the Duet.
+        for dormant in ('claudeduet', 'spark', 'muse', 'grokbot', 'dot'):
             self.assertFalse(config['providers'][dormant]['enabled'])
             self.assertNotIn('url', config['providers'][dormant])
             self.assertNotIn('key_env', config['providers'][dormant])
+        for pull_name in ('claudeduet', 'spark'):
+            self.assertEqual(config['providers'][pull_name]['capabilities'], {'image_input': False})
+        self.assertEqual(config['providers']['muse']['type'], 'muse')
+        self.assertEqual(config['providers']['grokbot']['type'], 'grok_webhook')
+        self.assertEqual(config['providers']['dot']['type'], 'dot_events')
         for api_name in ('openai', 'claude', 'gemini'):
             self.assertFalse(config['providers'][api_name]['enabled'])
             self.assertFalse(config['providers'][api_name]['api_usage_authorized'])
         self.assertFalse(config['providers']['chatgpt-plan']['plan_usage_authorized'])
         for project in config['projects'].values():
             self.assertEqual(project['providers'], {
-                'agent': 'muse', 'agent:muse': 'muse',
+                'agent': 'clauderoutine', 'agent:clauderoutine': 'clauderoutine',
+                'agent:claudeduet': 'claudeduet',
                 'api': 'openai', 'api:openai': 'openai', 'api:claude': 'claude',
                 'api:gemini': 'gemini', 'api:chatgpt-plan': 'chatgpt-plan',
             })
+            self.assertEqual(project['max_timeout_seconds'], 21600)
+            for tier, expected in (
+                ('simple', ('-fast', 'low')),
+                ('standard', ('', 'medium')),
+                ('complex', ('-strong', 'high')),
+            ):
+                suffix, effort = expected
+                for name in ('clauderoutine', 'claudeduet', 'spark'):
+                    entry = project['routing']['complexity_tiers'][tier][name]
+                    self.assertEqual(entry['model'], f'configured-{name}{suffix}')
+                    self.assertEqual(entry['reasoning_effort'], effort)
             for name, scenario in project['routing']['scenarios'].items():
+                self.assertNotIn('spark', scenario['providers'])
                 if scenario['mode'] == 'agent':
-                    self.assertEqual(scenario['providers'], ['muse'])
+                    self.assertEqual(scenario['providers'], ['clauderoutine', 'claudeduet'])
                 elif scenario['mode'] == 'auto':
-                    self.assertEqual(scenario['providers'], ['openai', 'claude', 'gemini', 'muse'])
+                    self.assertEqual(scenario['providers'],
+                                     ['openai', 'claude', 'gemini', 'clauderoutine', 'claudeduet'])
                 else:
                     self.assertEqual(scenario['providers'], ['openai', 'claude', 'gemini'])
+
+    def test_worker_example_enables_routine_and_duet_but_not_spark(self):
+        config = json.loads((ROOT / 'cloudflare/task-service/wrangler.example.jsonc').read_text())
+        providers = config['vars']['AGENT_PROVIDERS']
+        self.assertEqual(set(providers),
+                         {'clauderoutine', 'claudeduet', 'spark', 'muse', 'grokbot', 'dot'})
+        self.assertTrue(providers['clauderoutine']['enabled'])
+        self.assertEqual(providers['clauderoutine']['type'], 'claude_routine')
+        self.assertTrue(providers['claudeduet']['enabled'])
+        self.assertEqual(providers['claudeduet']['type'], 'claudeduet')
+        self.assertFalse(providers['spark']['enabled'])
+        self.assertEqual(providers['spark']['type'], 'gemini_spark')
+        for name in ('spark', 'muse', 'grokbot', 'dot'):
+            self.assertFalse(providers[name]['enabled'])
+        for name in ('claudeduet', 'spark'):
+            self.assertEqual(providers[name]['capabilities'], {'image_input': False})
+            self.assertNotIn('poll', providers[name])
+        self.assertEqual(config['vars']['AUTH_CLIENTS'], {})
+        self.assertEqual(config['vars']['ADMISSIONS_JSON'], '[]')
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

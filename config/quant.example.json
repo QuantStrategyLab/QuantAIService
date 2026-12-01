@@ -13,16 +13,32 @@
     }
   },
   "providers": {
-    "muse": {
-      "type": "muse",
-      "enabled": true
-    },
-    "grokbot": {
-      "type": "grok_webhook",
-      "enabled": false
+    "clauderoutine": {
+      "type": "claude_routine",
+      "enabled": true,
+      "url": "https://api.anthropic.com/v1/claude_code/routines/trig_CONFIGURE/fire",
+      "key_env": "AI_SERVICE_CLAUDE_ROUTINE_KEY"
     },
     "claudeduet": {
       "type": "claudeduet",
+      "enabled": false,
+      "capabilities": {
+        "image_input": false
+      }
+    },
+    "spark": {
+      "type": "gemini_spark",
+      "enabled": false,
+      "capabilities": {
+        "image_input": false
+      }
+    },
+    "muse": {
+      "type": "muse",
+      "enabled": false
+    },
+    "grokbot": {
+      "type": "grok_webhook",
       "enabled": false
     },
     "dot": {
@@ -65,8 +81,9 @@
   "projects": {
     "example-org/ExampleResearch": {
       "providers": {
-        "agent": "muse",
-        "agent:muse": "muse",
+        "agent": "clauderoutine",
+        "agent:clauderoutine": "clauderoutine",
+        "agent:claudeduet": "claudeduet",
         "api": "openai",
         "api:openai": "openai",
         "api:claude": "claude",
@@ -74,10 +91,20 @@
         "api:chatgpt-plan": "chatgpt-plan"
       },
       "models": {
-        "muse": [
-          "configured-muse",
-          "configured-muse-fast",
-          "configured-muse-strong"
+        "clauderoutine": [
+          "configured-clauderoutine",
+          "configured-clauderoutine-fast",
+          "configured-clauderoutine-strong"
+        ],
+        "claudeduet": [
+          "configured-claudeduet",
+          "configured-claudeduet-fast",
+          "configured-claudeduet-strong"
+        ],
+        "spark": [
+          "configured-spark",
+          "configured-spark-fast",
+          "configured-spark-strong"
         ],
         "openai": [
           "CONFIGURE_APPROVED_OPENAI_MODEL"
@@ -95,7 +122,7 @@
         ]
       },
       "max_active": 2,
-      "max_timeout_seconds": 3600,
+      "max_timeout_seconds": 21600,
       "routing": {
         "schema_version": "task.routing.v1",
         "categories": {
@@ -129,7 +156,8 @@
             "category": "quant_review",
             "mode": "agent",
             "providers": [
-              "muse"
+              "clauderoutine",
+              "claudeduet"
             ],
             "matching": {
               "hints": [
@@ -146,8 +174,12 @@
             },
             "tier_overrides": {
               "complex": {
-                "muse": {
-                  "model": "configured-muse-strong",
+                "clauderoutine": {
+                  "model": "configured-clauderoutine-strong",
+                  "reasoning_effort": "high"
+                },
+                "claudeduet": {
+                  "model": "configured-claudeduet-strong",
                   "reasoning_effort": "high"
                 }
               }
@@ -157,7 +189,8 @@
             "category": "quant_review",
             "mode": "agent",
             "providers": [
-              "muse"
+              "clauderoutine",
+              "claudeduet"
             ],
             "matching": {
               "hints": [
@@ -174,7 +207,8 @@
               "openai",
               "claude",
               "gemini",
-              "muse"
+              "clauderoutine",
+              "claudeduet"
             ],
             "matching": {
               "hints": [
@@ -189,7 +223,8 @@
             "category": "quant_ops",
             "mode": "agent",
             "providers": [
-              "muse"
+              "clauderoutine",
+              "claudeduet"
             ],
             "matching": {
               "hints": [
@@ -208,7 +243,8 @@
               "openai",
               "claude",
               "gemini",
-              "muse"
+              "clauderoutine",
+              "claudeduet"
             ],
             "matching": {
               "hints": [
@@ -269,8 +305,16 @@
         },
         "complexity_tiers": {
           "simple": {
-            "muse": {
-              "model": "configured-muse-fast",
+            "clauderoutine": {
+              "model": "configured-clauderoutine-fast",
+              "reasoning_effort": "low"
+            },
+            "claudeduet": {
+              "model": "configured-claudeduet-fast",
+              "reasoning_effort": "low"
+            },
+            "spark": {
+              "model": "configured-spark-fast",
               "reasoning_effort": "low"
             },
             "openai": {
@@ -291,8 +335,16 @@
             }
           },
           "standard": {
-            "muse": {
-              "model": "configured-muse",
+            "clauderoutine": {
+              "model": "configured-clauderoutine",
+              "reasoning_effort": "medium"
+            },
+            "claudeduet": {
+              "model": "configured-claudeduet",
+              "reasoning_effort": "medium"
+            },
+            "spark": {
+              "model": "configured-spark",
               "reasoning_effort": "medium"
             },
             "openai": {
@@ -313,8 +365,16 @@
             }
           },
           "complex": {
-            "muse": {
-              "model": "configured-muse-strong",
+            "clauderoutine": {
+              "model": "configured-clauderoutine-strong",
+              "reasoning_effort": "high"
+            },
+            "claudeduet": {
+              "model": "configured-claudeduet-strong",
+              "reasoning_effort": "high"
+            },
+            "spark": {
+              "model": "configured-spark-strong",
               "reasoning_effort": "high"
             },
             "openai": {
@@ -348,17 +408,44 @@
   "grants": [
     {
       "issuer": "https://CONFIGURE_IDENTITY_PROVIDER",
-      "subject": "CONFIGURE_MUSE_CONNECTION_SUBJECT",
-      "identity": "quant-muse",
-      "provider": "muse",
+      "subject": "CONFIGURE_CLAUDEROUTINE_CONNECTION_SUBJECT",
+      "identity": "quant-clauderoutine",
+      "provider": "clauderoutine",
       "scopes": [
         "tasks:read",
-        "tasks:work",
-        "events:subscribe"
+        "tasks:work"
       ],
       "owner": "example-org",
       "claims": {
-        "azp": "CONFIGURE_MUSE_CLIENT"
+        "azp": "CONFIGURE_CLAUDEROUTINE_CLIENT"
+      }
+    },
+    {
+      "issuer": "https://CONFIGURE_IDENTITY_PROVIDER",
+      "subject": "CONFIGURE_CLAUDEDUET_CONNECTION_SUBJECT",
+      "identity": "quant-claudeduet",
+      "provider": "claudeduet",
+      "scopes": [
+        "tasks:read",
+        "tasks:work"
+      ],
+      "owner": "example-org",
+      "claims": {
+        "azp": "CONFIGURE_CLAUDEDUET_CLIENT"
+      }
+    },
+    {
+      "issuer": "https://CONFIGURE_IDENTITY_PROVIDER",
+      "subject": "CONFIGURE_SPARK_CONNECTION_SUBJECT",
+      "identity": "quant-spark",
+      "provider": "spark",
+      "scopes": [
+        "tasks:read",
+        "tasks:work"
+      ],
+      "owner": "example-org",
+      "claims": {
+        "azp": "CONFIGURE_SPARK_CLIENT"
       }
     },
     {
