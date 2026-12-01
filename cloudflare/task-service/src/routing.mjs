@@ -7,7 +7,7 @@ const MODES=new Set(['api','agent','auto']);
 const CONCRETE_MODES=new Set(['api','agent']);
 const DEFAULT_MODE_BY_TIER={simple:'api',standard:'api',complex:'agent'};
 const API_PROVIDER_TYPES=new Set(['gemini_api','openai_api','anthropic_api','chatgpt_plan_oauth']);
-const AGENT_PROVIDER_TYPES=new Set(['muse','dot_events','grok_webhook','claude_routine','claudeduet']);
+const AGENT_PROVIDER_TYPES=new Set(['muse','dot_events','grok_webhook','claude_routine','claudeduet','gemini_spark']);
 const EFFORTS=new Set(['low','medium','high']);
 const PROVIDER=/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const REGISTRY_ID=/^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
@@ -17,6 +17,13 @@ const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const fail=message=>{throw Object.assign(new Error(message),{name:'RoutingError'});};
 const requireId=(value,label)=>{if(typeof value!=='string'||!REGISTRY_ID.test(value))fail(`invalid ${label}`);return value;};
 const raiseTier=(current,floor)=>floor&&TIER_RANK[floor]>TIER_RANK[current]?floor:current;
+
+// Image detection is shared by tier heuristics and the pull-adapter capability filter.
+export function requestHasImage(request){
+  const materials=Array.isArray(request?.materials)?request.materials:[];
+  return materials.some(item=>object(item)&&(item.type==='image'||Array.isArray(item.images)||
+    (typeof item.mime_type==='string'&&item.mime_type.startsWith('image/'))));
+}
 
 export function configuredProviderMode(item){
   if(!object(item))return null;
@@ -185,8 +192,7 @@ export function resolveComplexity(request,scenarioId,routing={}){
   const materials=Array.isArray(request.materials)?request.materials:[];
   // Size floors are UTF-8 bytes (same unit as the Python material_bytes helper).
   const size=new TextEncoder().encode(JSON.stringify({objective:request.objective??'',materials})).length;
-  const hasImage=materials.some(item=>object(item)&&(item.type==='image'||Array.isArray(item.images)||
-    (typeof item.mime_type==='string'&&item.mime_type.startsWith('image/'))));
+  const hasImage=requestHasImage(request);
   const thresholds=matching.size_thresholds??{};
   const sizeStandard=thresholds.standard??heuristics.size_standard;
   const sizeComplex=thresholds.complex??heuristics.size_complex;
@@ -218,7 +224,7 @@ function tierEntry(routing,scenarioId,tier,provider){
   return entry;
 }
 
-export function decideRoute(routing,request,{project,providerReady,providerMode,entryReady,log}={}){
+export function decideRoute(routing,request,{project,providerReady,providerMode,entryReady,providerCapabilities,log}={}){
   routing=validateRoutingConfig(routing);
   const scenarioId=request.scenario;
   if(typeof scenarioId!=='string'||!Object.hasOwn(routing.scenarios,scenarioId))fail('scenario is not configured for this project');
@@ -228,27 +234,50 @@ export function decideRoute(routing,request,{project,providerReady,providerMode,
   if(request.mode!=null && request.mode!=='auto' && request.mode!==effectiveMode)fail('request mode does not match scenario mode');
   const category=configured.category??null;
   const skips=[];
-  for(const provider of configured.providers){
+  const imageRequest=requestHasImage(request);
+  // Capability and tier checks are readiness-independent so the same ordered
+  // candidate set can be reused for claim-timeout handoff fallbacks.
+  const capabilityAllowed=provider=>{
+    if(!imageRequest||typeof providerCapabilities!=='function')return true;
+    const capabilities=providerCapabilities(provider);
+    return capabilities?.image_input!==false;
+  };
+  // Fallbacks intentionally skip the trigger/credential readiness check: a
+  // provider that is merely offline now may be ready when the claim timeout expires.
+  const candidate=(provider,checkEntryReady)=>{
     if(typeof providerMode==='function'){
       const pm=providerMode(provider);
-      if(pm!=null&&pm!==effectiveMode){skips.push(`skip:${provider}:mode_mismatch`);continue;}
+      if(pm!=null&&pm!==effectiveMode)return {skip:'mode_mismatch'};
     }
-    const [ready,detail]=providerReady(provider);
-    if(!ready){skips.push(`skip:${provider}:${detail}`);continue;}
+    if(!capabilityAllowed(provider))return {skip:'no_image_input'};
     let entry;
     try{entry=tierEntry(routing,scenarioId,tier,provider);}
-    catch(e){skips.push(`skip:${provider}:${e.message}`);continue;}
+    catch(e){return {skip:e.message};}
     let model=entry.model;
-    if(typeof entryReady==='function'){
+    if(checkEntryReady&&typeof entryReady==='function'){
       const [ok,why,configuredModel]=entryReady(provider,entry,tier,effectiveMode);
-      if(!ok){skips.push(`skip:${provider}:${why}`);continue;}
+      if(!ok)return {skip:why};
       model=configuredModel??model;
     }
+    return {provider,model,reasoning_effort:entry.reasoning_effort};
+  };
+  for(const provider of configured.providers){
+    const eligible=candidate(provider,true);
+    if(eligible.skip){skips.push(`skip:${provider}:${eligible.skip}`);continue;}
+    const [ready,detail]=providerReady(provider);
+    if(!ready){skips.push(`skip:${provider}:${detail}`);continue;}
+    const {model,reasoning_effort}=eligible;
     if(Object.hasOwn(request,'model')&&request.model!==model)fail('model does not match complexity tier');
+    const fallbacks=[];
+    for(const other of configured.providers){
+      if(other===provider)continue;
+      const fallback=candidate(other,false);
+      if(!fallback.skip)fallbacks.push({provider:fallback.provider,model:fallback.model,reasoning_effort:fallback.reasoning_effort});
+    }
     let reason=`scenario:${scenarioId};tier:${tier};mode:${effectiveMode}`;
     if(category)reason=`category:${category};`+reason;
     if(skips.length)reason+=';'+skips.join(';');
-    const decision={provider,scenario:scenarioId,category,tier,model,reasoning_effort:entry.reasoning_effort,mode:effectiveMode,reason};
+    const decision={provider,scenario:scenarioId,category,tier,model,reasoning_effort,mode:effectiveMode,reason,fallbacks};
     const payload={event:'task_routing',project_masked:maskProject(project),provider:decision.provider,mode:decision.mode,category:decision.category,
       tier:decision.tier,model:decision.model,effort:decision.reasoning_effort,reason:decision.reason,scenario:decision.scenario};
     (log??console).info?.(JSON.stringify(payload));
@@ -260,7 +289,7 @@ export function decideRoute(routing,request,{project,providerReady,providerMode,
 // Named agents that may register MCP event subscriptions (Dot always; Muse when not using webhook_trigger).
 export const EVENT_AGENTS=new Set(['dot','muse']);
 
-export function providerReadiness(name,{env={},configuredProviders={},activeSubscriptions=null,hasDotSubscription=false,hasMuseSubscription=false}={}){
+export function providerReadiness(name,{env={},configuredProviders={},activeSubscriptions=null,hasDotSubscription=false,hasMuseSubscription=false,lastSeen=null,now}={}){
   const item=configuredProviders[name];
   if(!item)return [false,'not_configured'];
   const kind=item.type;
@@ -272,7 +301,7 @@ export function providerReadiness(name,{env={},configuredProviders={},activeSubs
           ?Boolean(activeSubscriptions.get(name))
           :Object.hasOwn(activeSubscriptions,name)&&Boolean(activeSubscriptions[name]))
       :(kind==='dot_events'?hasDotSubscription:kind==='muse'?hasMuseSubscription:false);
-    return agentReadiness(name,item,{env,hasLiveSubscription});
+    return agentReadiness(name,item,{env,hasLiveSubscription,lastSeen,now});
   }
   if(['gemini_api','openai_api','anthropic_api'].includes(kind)){
     if(item.enabled!==true||item.api_usage_authorized!==true)return [false,'disabled'];

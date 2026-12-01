@@ -22,7 +22,8 @@ Modes = frozenset({'api', 'agent', 'auto'})
 ConcreteModes = frozenset({'api', 'agent'})
 DEFAULT_MODE_BY_TIER = {'simple': 'api', 'standard': 'api', 'complex': 'agent'}
 _API_PROVIDER_TYPES = frozenset({'gemini_api', 'openai_api', 'anthropic_api', 'chatgpt_plan_oauth'})
-_AGENT_PROVIDER_TYPES = frozenset({'muse', 'dot_events', 'grok_webhook', 'claude_routine', 'claudeduet'})
+_AGENT_PROVIDER_TYPES = frozenset({'muse', 'dot_events', 'grok_webhook', 'claude_routine',
+                                   'claudeduet', 'gemini_spark'})
 Efforts = frozenset({'low', 'medium', 'high'})
 ProviderName = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 RegistryId = re.compile(r'^[A-Za-z][A-Za-z0-9_-]{0,63}$')
@@ -540,6 +541,7 @@ def provider_readiness(name: str, *, env: dict[str, str] | None,
         if not isinstance(token_env, str) or not environment.get(token_env):
             return False, 'missing_credential'
         return True, 'ready'
-    if kind == 'claudeduet':
-        return False, 'unavailable'
+    if kind in {'claudeduet', 'gemini_spark'}:
+        # Pull-poll agents are served by the Cloudflare Worker only.
+        return False, 'disabled' if item.get('enabled') is not True else 'worker_only'
     return False, 'unsupported'
