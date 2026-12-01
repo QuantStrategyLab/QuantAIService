@@ -769,7 +769,7 @@ try{
   assert.ok(handed.deadline>nowSec());
   assert.ok((await worker.eventStatuses(project,task.id)).includes('reassigned'));
  });
- await test('event-driven fallback receives a task handed off after the push claim timeout',async()=>{
+ await test('event-driven providers are never handoff targets',async()=>{
   const nowSec=()=>Date.now()/1000;
   nativeReply=200;
   const subscription=await rpc('events/subscribe',{name:'task.requested',arguments:{project},delivery:{mode:'webhook',url:'https://dot-callback.example/handoff-events',secret},ttlMs:3600000});
@@ -778,17 +778,14 @@ try{
     const task=await submit('push-event-handoff',{scenario:'push_event',objective:'Event fallback handoff',materials:[],output_schema:{type:'object'}});
     const running=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.status==='running'&&row.handle?row:null;});
     assert.equal(running.provider,'grok');
+    const before=deliveries.filter(d=>d.body.data.task_id===task.id).length;
     await worker.setAssignedAt(project,task.id,nowSec()-65);
-    await worker.triggerAlarm();
-    const delivered=await until(()=>deliveries.find(d=>d.body.data.task_id===task.id&&d.body.data.change==='queued'));
-    assert.equal(delivered.body.data.project,project);
-    const handed=await worker.taskInternals(project,task.id);
-    assert.equal(handed.provider,'dot');assert.equal(handed.status,'running');
-    assert.equal(handed.handle.acceptance,'event_pending');assert.deepEqual(handed.fallbacks,null);
-    const statuses=await worker.eventStatuses(project,task.id);
-    assert.ok(statuses.includes('reassigned'));assert.ok(statuses.includes('queued'));
-    const claimed=await rpc('tools/call',{name:'claim_task',arguments:{task_id:task.id,attempt_id:'dot-handoff-claim'}},tokens.dot);
-    assert.equal(claimed.body.result.structuredContent.status,'running');
+    await worker.triggerAlarm();await worker.triggerAlarm();
+    const after=await worker.taskInternals(project,task.id);
+    assert.equal(after.provider,'grok');assert.equal(after.status,'running');
+    assert.ok(!(await worker.eventStatuses(project,task.id)).includes('reassigned'));
+    assert.equal(deliveries.filter(d=>d.body.data.task_id===task.id).length,before);
+    await assert.rejects(async()=>worker.nativeClaim(project,task.id,'dot'));
   }finally{
     await rpc('tools/call',{name:'delete_event_subscription',arguments:{subscription_id:subscription.body.result.id}});
   }

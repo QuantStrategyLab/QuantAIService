@@ -60,7 +60,11 @@ transaction to the first fallback whose provider is currently ready, rewrites
 the stored request model/reasoning effort, resets `assigned_at`, records a
 `reassigned` event, and drops consumed fallbacks. A ready push fallback returns
 the task to `queued` so the normal wake runs; a ready pull fallback enters
-`running` with `poll_pending`.
+`running` with `poll_pending`. Event-subscription agents (`dot_events`, `muse`
+without a trigger URL) are never handoff targets: their cursor-based fan-out
+cannot deliver a mid-flight reassignment exactly once. They remain valid
+primary providers. A due task that could not be handed off yet is retried after
+at most 60 seconds (immediately after a slow wake), never past its deadline.
 
 A definitive push-wake rejection (`submission_rejected`) also hands off
 immediately when a ready fallback exists. An ambiguous wake

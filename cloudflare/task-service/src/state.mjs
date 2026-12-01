@@ -520,6 +520,10 @@ export class TaskStore extends DurableObject {
       const fallback = fallbacks[i];
       if (!fallback || typeof fallback.provider !== 'string' || typeof fallback.model !== 'string' ||
           !['low', 'medium', 'high'].includes(fallback.reasoning_effort)) continue;
+      // Event-subscription agents deliver through their own cursor-based fan-out;
+      // a mid-flight reassignment cannot be delivered to them exactly once, so
+      // they are never handoff targets (they remain valid primary providers).
+      if (usesEventSubscription(this.env, fallback.provider)) continue;
       if (await this.#handoffReady(task.owner, fallback.provider, request, timestamp)) {
         return {chosen: fallback, index: i};
       }
@@ -532,7 +536,6 @@ export class TaskStore extends DurableObject {
   // together so a claim or cancellation can never interleave.
   #applyHandoff(task, fallbacks, chosen, index, {force = false} = {}) {
     const targetPull = usesPullPoll(this.env, chosen.provider);
-    const targetEvent = usesEventSubscription(this.env, chosen.provider);
     const pollHandle = JSON.stringify({task_id: task.id, acceptance: 'poll_pending', model_verification: 'unavailable'});
     return this.ctx.storage.transactionSync(() => {
       const row = this.#row(task.owner, task.id);
@@ -556,11 +559,7 @@ export class TaskStore extends DurableObject {
         chosen.provider, rewritten, remaining.length ? JSON.stringify(remaining) : null, at, at,
         targetPull ? 'running' : 'queued', targetPull ? pollHandle : null, task.id);
       this.sql.exec("INSERT INTO events(task_id,status,created) VALUES(?,?,?)", task.id, 'reassigned', at);
-      // Event-driven fallbacks are delivered by the subscription fan-out, which
-      // only reads queued/message/cancel events after its cursor. Re-queue the
-      // row and emit the normal queued event so the same path picks it up.
-      if (targetEvent) this.sql.exec("INSERT INTO events(task_id,status,created) VALUES(?,?,?)", task.id, 'queued', at);
-      return {targetPull, targetEvent};
+      return {targetPull};
     });
   }
 
@@ -587,7 +586,7 @@ export class TaskStore extends DurableObject {
       if (task.assigned_at == null) continue;
       if (timestamp - task.assigned_at < claimTimeoutSeconds(this.env, task.provider)) continue;
       const applied = await this.#handoffTask(task, {timestamp});
-      if (applied && !applied.targetPull && !applied.targetEvent) onPush();
+      if (applied && !applied.targetPull) onPush();
     }
   }
 
@@ -917,7 +916,7 @@ export class TaskStore extends DurableObject {
     // Native wakes run after the state block, so their accepted/ambiguous status
     // was not visible when the main alarm chose its next time. Schedule the
     // claim-timeout handoff now that those rows are durable.
-    const nextHandoff=this.#nextHandoffAt();
+    const nextHandoff=this.#nextHandoffAt(now(),{dueNow:true});
     if(nextHandoff!==null)await this.#wake(Math.max(Date.now()+10,nextHandoff*1000));
     // The durable submitting transition commits before any outbound inference.
     // A crash/lost receipt is outcome_unknown and never submits a replacement.
@@ -951,14 +950,17 @@ export class TaskStore extends DurableObject {
   // off (for example because its wake completed after the claim timeout, or no
   // fallback was ready yet) gets a bounded retry instead of waiting only for a
   // presence observation or the deadline. Presence polls still wake it sooner.
-  #nextHandoffAt(timestamp = now()) {
+  #nextHandoffAt(timestamp = now(), {dueNow = false} = {}) {
     let next = null;
-    for (const row of this.sql.exec(`SELECT provider,assigned_at FROM tasks WHERE status IN ('running','outcome_unknown')
+    for (const row of this.sql.exec(`SELECT provider,assigned_at,deadline FROM tasks WHERE status IN ('running','outcome_unknown')
       AND cancel_sent=0 AND worker IS NULL AND attempt IS NULL AND fallbacks IS NOT NULL
       AND json_extract(request,'$.mode')='agent'`).toArray()) {
-      if (row.assigned_at == null) continue;
+      // Expired rows are cancelled by the main pass and can never hand off.
+      if (row.assigned_at == null || row.deadline <= timestamp) continue;
       const due = row.assigned_at + claimTimeoutSeconds(this.env, row.provider);
-      const candidate = due > timestamp ? due : timestamp + 60;
+      // A row already due is retried right away when the caller asks (after a
+      // slow wake), otherwise after a bounded 60s, never past its deadline.
+      const candidate = due > timestamp ? due : Math.min(dueNow ? timestamp : timestamp + 60, row.deadline);
       if (next === null || candidate < next) next = candidate;
     }
     return next;
