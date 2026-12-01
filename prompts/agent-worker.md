@@ -9,7 +9,9 @@ write to any repository.
    call it and process every returned task you have not already handled in this
    run. If the tool is not available or the list is empty, stop after step 1.
 3. For each task, call `get_task` and read the objective, materials, current
-   revision, `output_schema`, and cancellation state.
+   revision, `output_schema`, cancellation state, and every follow-up message
+   in `messages` (oldest first). Later messages amend or correct the original
+   objective and may add materials; apply them.
 4. Call `claim_task` with a stable `attempt_id` of `<provider>-<task_id>` (for
    example `clauderoutine-<task_id>` or `claudeduet-<task_id>`). Reuse the same
    `attempt_id` on retries. If the claim conflicts with another worker, skip the
@@ -17,8 +19,10 @@ write to any repository.
 5. If the task is marked `cancel_requested`, report `cancelled` with
    `report_task_result` and do not perform the objective. If an unclaimed task
    rejects the claim in that state, skip it.
-6. Otherwise do the objective strictly within the task's supplied materials and
-   stated constraints. Do not fetch unrelated data, and produce only the
+6. Otherwise do the objective, as amended by its follow-up messages, strictly
+   within the task's supplied materials (including those added by messages) and
+   stated constraints. If a message arrives after you claimed the task, call
+   `get_task` again before reporting and use the current revision. Do not fetch unrelated data, and produce only the
    requested result.
 7. Call `report_task_result` once with the `task_id`, `attempt_id`, current
    `revision`, and `status` (`completed`, `failed`, or `cancelled`). For
