@@ -74,7 +74,7 @@ const observed=Base=>class extends Base {
   async readPresence(owner,provider){const row=this.sql.exec('SELECT last_seen FROM agent_presence WHERE owner=? AND provider=?',owner,provider).toArray()[0];return row?row.last_seen:null;}
   async setAssignedAt(owner,id,assignedAt){this.sql.exec('UPDATE tasks SET assigned_at=? WHERE id=? AND owner=?',assignedAt,id,owner);}
   async taskInternals(owner,id){
-    const row=this.sql.exec('SELECT id,provider,status,handle,request,fallbacks,assigned_at,worker,attempt FROM tasks WHERE id=? AND owner=?',id,owner).toArray()[0];
+    const row=this.sql.exec('SELECT id,provider,status,handle,request,fallbacks,assigned_at,deadline,worker,attempt FROM tasks WHERE id=? AND owner=?',id,owner).toArray()[0];
     return row?{...row,request:JSON.parse(row.request),handle:row.handle?JSON.parse(row.handle):null,fallbacks:row.fallbacks?JSON.parse(row.fallbacks):null}:null;
   }
   async eventStatuses(owner,id){return this.sql.exec('SELECT status FROM events WHERE task_id=? ORDER BY seq',id).toArray().map(row=>row.status);}
