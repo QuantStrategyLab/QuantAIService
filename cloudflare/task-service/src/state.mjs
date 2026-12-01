@@ -532,6 +532,7 @@ export class TaskStore extends DurableObject {
   // together so a claim or cancellation can never interleave.
   #applyHandoff(task, fallbacks, chosen, index, {force = false} = {}) {
     const targetPull = usesPullPoll(this.env, chosen.provider);
+    const targetEvent = usesEventSubscription(this.env, chosen.provider);
     const pollHandle = JSON.stringify({task_id: task.id, acceptance: 'poll_pending', model_verification: 'unavailable'});
     return this.ctx.storage.transactionSync(() => {
       const row = this.#row(task.owner, task.id);
@@ -555,7 +556,11 @@ export class TaskStore extends DurableObject {
         chosen.provider, rewritten, remaining.length ? JSON.stringify(remaining) : null, at, at,
         targetPull ? 'running' : 'queued', targetPull ? pollHandle : null, task.id);
       this.sql.exec("INSERT INTO events(task_id,status,created) VALUES(?,?,?)", task.id, 'reassigned', at);
-      return {targetPull};
+      // Event-driven fallbacks are delivered by the subscription fan-out, which
+      // only reads queued/message/cancel events after its cursor. Re-queue the
+      // row and emit the normal queued event so the same path picks it up.
+      if (targetEvent) this.sql.exec("INSERT INTO events(task_id,status,created) VALUES(?,?,?)", task.id, 'queued', at);
+      return {targetPull, targetEvent};
     });
   }
 
@@ -582,7 +587,7 @@ export class TaskStore extends DurableObject {
       if (task.assigned_at == null) continue;
       if (timestamp - task.assigned_at < claimTimeoutSeconds(this.env, task.provider)) continue;
       const applied = await this.#handoffTask(task, {timestamp});
-      if (applied && !applied.targetPull) onPush();
+      if (applied && !applied.targetPull && !applied.targetEvent) onPush();
     }
   }
 
@@ -942,8 +947,10 @@ export class TaskStore extends DurableObject {
     if(apiJobs.length||nativeJobs.length)await this.#startCompletionDelivery();
   }
 
-  // Only future due times are rearmed here; a due task with no ready fallback
-  // waits for a new presence observation or its deadline instead of a busy loop.
+  // A future due time is rearmed exactly. A due row that has not been handed
+  // off (for example because its wake completed after the claim timeout, or no
+  // fallback was ready yet) gets a bounded retry instead of waiting only for a
+  // presence observation or the deadline. Presence polls still wake it sooner.
   #nextHandoffAt(timestamp = now()) {
     let next = null;
     for (const row of this.sql.exec(`SELECT provider,assigned_at FROM tasks WHERE status IN ('running','outcome_unknown')
@@ -951,8 +958,8 @@ export class TaskStore extends DurableObject {
       AND json_extract(request,'$.mode')='agent'`).toArray()) {
       if (row.assigned_at == null) continue;
       const due = row.assigned_at + claimTimeoutSeconds(this.env, row.provider);
-      if (due <= timestamp) continue;
-      if (next === null || due < next) next = due;
+      const candidate = due > timestamp ? due : timestamp + 60;
+      if (next === null || candidate < next) next = candidate;
     }
     return next;
   }

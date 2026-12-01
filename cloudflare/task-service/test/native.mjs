@@ -21,7 +21,7 @@ for(const name of ['grok','claude','grokbot','claudeduet','muse','duet-enabled',
  policy.PROJECT_POLICIES[project].models[name]=['configured-bot'];
 }
 policy.SYNTHETIC_ROUTINE_KEY='synthetic-routine-key';
-policy.AGENT_PROVIDERS={dot:{type:'dot_events',enabled:true},grok:{type:'grok_webhook',enabled:true,url:'https://routine.example/trigger',key_env:'SYNTHETIC_ROUTINE_KEY'},claude:{type:'claude_routine',enabled:true,url:'https://api.anthropic.com/v1/claude_code/routines/trig_SYNTHETIC/fire',key_env:'SYNTHETIC_ROUTINE_KEY'},'disabled-bot':{type:'grok_webhook',enabled:false,url:'https://routine.example/trigger',key_env:'SYNTHETIC_ROUTINE_KEY'},'missing-bot-key':{type:'grok_webhook',enabled:true,url:'https://routine.example/trigger',key_env:'ABSENT_KEY'}};
+policy.AGENT_PROVIDERS={dot:{type:'dot_events',enabled:true},grok:{type:'grok_webhook',enabled:true,url:'https://routine.example/trigger',key_env:'SYNTHETIC_ROUTINE_KEY',claim_timeout_seconds:60},claude:{type:'claude_routine',enabled:true,url:'https://api.anthropic.com/v1/claude_code/routines/trig_SYNTHETIC/fire',key_env:'SYNTHETIC_ROUTINE_KEY'},'disabled-bot':{type:'grok_webhook',enabled:false,url:'https://routine.example/trigger',key_env:'SYNTHETIC_ROUTINE_KEY'},'missing-bot-key':{type:'grok_webhook',enabled:true,url:'https://routine.example/trigger',key_env:'ABSENT_KEY'}};
 policy.AGENT_PROVIDERS.grokbot={...policy.AGENT_PROVIDERS.grok};
 policy.AGENT_PROVIDERS.claudeduet={type:'claudeduet',enabled:false};
 policy.AGENT_PROVIDERS.muse={type:'muse',enabled:false};
@@ -590,13 +590,14 @@ try{
   policy.PROJECT_POLICIES[project].models.spark=['spark-model'];
   policy.PROJECT_POLICIES[project].providers['agent:spark']='spark';
   policy.PROJECT_POLICIES[project].max_active=60;
-  const tier={claudeduet:{model:'duet-model',reasoning_effort:'low'},spark:{model:'spark-model',reasoning_effort:'low'},grok:{model:'configured-bot',reasoning_effort:'low'}};
+  const tier={claudeduet:{model:'duet-model',reasoning_effort:'low'},spark:{model:'spark-model',reasoning_effort:'low'},grok:{model:'configured-bot',reasoning_effort:'low'},dot:{model:'configured-dot',reasoning_effort:'low'}};
   policy.PROJECT_POLICIES[project].routing={schema_version:'task.routing.v1',
    scenarios:{
     pull_handoff:{mode:'agent',providers:['claudeduet','spark'],matching:{default_complexity:'simple'}},
     pull_image:{mode:'agent',providers:['claudeduet','spark'],matching:{default_complexity:'simple',min_with_image:'simple'}},
     pull_push:{mode:'agent',providers:['claudeduet','grok'],matching:{default_complexity:'simple'}},
     push_pull:{mode:'agent',providers:['grok','claudeduet'],matching:{default_complexity:'simple'}},
+    push_event:{mode:'agent',providers:['grok','dot'],matching:{default_complexity:'simple'}},
    },complexity_tiers:{simple:tier,standard:tier,complex:tier}};
   await worker.policy({AUTH_CLIENTS:policy.AUTH_CLIENTS,ADMISSIONS_JSON:policy.ADMISSIONS_JSON,PROJECT_CONTEXTS:policy.PROJECT_CONTEXTS,PROJECT_POLICIES:policy.PROJECT_POLICIES});
   await mf.setOptions({cf:false,handleRuntimeStdio,workers:[{name:'personal',modules:true,script:fixture,compatibilityDate:'2026-07-30',compatibilityFlags:['global_fetch_strictly_public'],bindings:policy,kvNamespaces:{OAUTH_KV:'test-oauth'},durableObjects:{TASK_STATE:{className:stateClass,useSQLite:true}},serviceBindings:{TASK_SERVICE:{name:'personal',entrypoint:'TaskService'}},outboundService}]});
@@ -747,6 +748,50 @@ try{
   assert.ok((await worker.eventStatuses(project,task.id)).includes('reassigned'));
   await assert.rejects(async()=>worker.nativeClaim(project,task.id,'grok'));
   assert.equal((await rpc('tools/call',{name:'claim_task',arguments:{task_id:task.id,attempt_id:'duet-after-push'}},tokens.duet)).body.result.structuredContent.status,'running');
+ });
+ await test('late successful push wake schedules a bounded handoff recheck before the deadline',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  nativeReply=200;
+  await worker.seedPresence(project,'claudeduet',nowSec()-3600);
+  const task=await submit('push-late-wake',{scenario:'push_pull',objective:'Late wake recheck',materials:[],output_schema:{type:'object'}});
+  const running=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.status==='running'&&row.handle?row:null;});
+  assert.equal(running.provider,'grok');
+  // The wake finished after the 60s claim timeout, so its assigned_at is already due.
+  await worker.setAssignedAt(project,task.id,nowSec()-65);
+  const stats=await worker.alarmProbe('tick');
+  assert.ok(stats.scheduledDelayMs!==null,'a due unclaimed task must keep a wake scheduled');
+  assert.ok(stats.scheduledDelayMs<=61000,`expected a recheck within 60s, got ${stats.scheduledDelayMs}ms`);
+  // The next recheck sees the now-ready pull fallback and hands off before the deadline.
+  await worker.seedPresence(project,'claudeduet',nowSec());
+  await worker.triggerAlarm();
+  const handed=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.provider==='claudeduet'?row:null;});
+  assert.equal(handed.status,'running');assert.equal(handed.handle.acceptance,'poll_pending');
+  assert.ok(handed.deadline>nowSec());
+  assert.ok((await worker.eventStatuses(project,task.id)).includes('reassigned'));
+ });
+ await test('event-driven fallback receives a task handed off after the push claim timeout',async()=>{
+  const nowSec=()=>Date.now()/1000;
+  nativeReply=200;
+  const subscription=await rpc('events/subscribe',{name:'task.requested',arguments:{project},delivery:{mode:'webhook',url:'https://dot-callback.example/handoff-events',secret},ttlMs:3600000});
+  assert.ok(subscription.body.result?.id,JSON.stringify(subscription.body));
+  try{
+    const task=await submit('push-event-handoff',{scenario:'push_event',objective:'Event fallback handoff',materials:[],output_schema:{type:'object'}});
+    const running=await until(async()=>{const row=await worker.taskInternals(project,task.id);return row.status==='running'&&row.handle?row:null;});
+    assert.equal(running.provider,'grok');
+    await worker.setAssignedAt(project,task.id,nowSec()-65);
+    await worker.triggerAlarm();
+    const delivered=await until(()=>deliveries.find(d=>d.body.data.task_id===task.id&&d.body.data.change==='queued'));
+    assert.equal(delivered.body.data.project,project);
+    const handed=await worker.taskInternals(project,task.id);
+    assert.equal(handed.provider,'dot');assert.equal(handed.status,'running');
+    assert.equal(handed.handle.acceptance,'event_pending');assert.deepEqual(handed.fallbacks,null);
+    const statuses=await worker.eventStatuses(project,task.id);
+    assert.ok(statuses.includes('reassigned'));assert.ok(statuses.includes('queued'));
+    const claimed=await rpc('tools/call',{name:'claim_task',arguments:{task_id:task.id,attempt_id:'dot-handoff-claim'}},tokens.dot);
+    assert.equal(claimed.body.result.structuredContent.status,'running');
+  }finally{
+    await rpc('tools/call',{name:'delete_event_subscription',arguments:{subscription_id:subscription.body.result.id}});
+  }
  });
  await test('definitively rejected push wake hands off immediately',async()=>{
   const nowSec=()=>Date.now()/1000;
