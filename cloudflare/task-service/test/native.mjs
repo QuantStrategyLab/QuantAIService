@@ -781,6 +781,8 @@ try{
     const before=deliveries.filter(d=>d.body.data.task_id===task.id).length;
     await worker.setAssignedAt(project,task.id,nowSec()-65);
     await worker.triggerAlarm();await worker.triggerAlarm();
+    const stats=await worker.alarmProbe('tick');
+    assert.ok(stats.scheduledDelayMs===null||stats.scheduledDelayMs>=1000,`no busy-loop for a due task without an eligible fallback, got ${stats.scheduledDelayMs}ms`);
     const after=await worker.taskInternals(project,task.id);
     assert.equal(after.provider,'grok');assert.equal(after.status,'running');
     assert.ok(!(await worker.eventStatuses(project,task.id)).includes('reassigned'));

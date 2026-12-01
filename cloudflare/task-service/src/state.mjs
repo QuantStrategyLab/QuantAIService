@@ -915,8 +915,11 @@ export class TaskStore extends DurableObject {
     }
     // Native wakes run after the state block, so their accepted/ambiguous status
     // was not visible when the main alarm chose its next time. Schedule the
-    // claim-timeout handoff now that those rows are durable.
-    const nextHandoff=this.#nextHandoffAt(now(),{dueNow:true});
+    // claim-timeout handoff now that those rows are durable. Only a pass that
+    // actually sent a new wake may request an immediate re-check; otherwise a
+    // due row with no eligible fallback would re-arm the alarm every pass.
+    const wokeNow=nativeJobs.some(job=>job.seq===undefined&&job.change==='requested');
+    const nextHandoff=this.#nextHandoffAt(now(),{dueNow:wokeNow});
     if(nextHandoff!==null)await this.#wake(Math.max(Date.now()+10,nextHandoff*1000));
     // The durable submitting transition commits before any outbound inference.
     // A crash/lost receipt is outcome_unknown and never submits a replacement.
