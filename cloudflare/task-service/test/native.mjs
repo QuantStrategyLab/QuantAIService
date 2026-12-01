@@ -94,16 +94,30 @@ try{
   assert.deepEqual(config.AUTH_CLIENTS,{});assert.equal(config.ADMISSIONS_JSON,'[]');
   assert.deepEqual(config.PROJECT_CONTEXTS,{});assert.deepEqual(config.PROJECT_POLICIES,{});
   const agents=config.AGENT_PROVIDERS;
-  assert.deepEqual(agents,{muse:{type:'muse',enabled:true},grokbot:{type:'grok_webhook',enabled:false},claudeduet:{type:'claudeduet',enabled:false},dot:{type:'dot_events',enabled:false}});
+  assert.deepEqual(agents,{
+    clauderoutine:{type:'claude_routine',enabled:true,url:'https://api.anthropic.com/v1/claude_code/routines/trig_CONFIGURE/fire',key_env:'AI_SERVICE_CLAUDE_ROUTINE_KEY'},
+    claudeduet:{type:'claudeduet',enabled:true,capabilities:{image_input:false}},
+    spark:{type:'gemini_spark',enabled:false,capabilities:{image_input:false}},
+    muse:{type:'muse',enabled:false},
+    grokbot:{type:'grok_webhook',enabled:false},
+    dot:{type:'dot_events',enabled:false},
+  });
   assert.equal(config.API_PROVIDERS.openai.type,'openai_api');assert.equal(config.API_PROVIDERS.openai.enabled,false);
   assert.equal(config.API_PROVIDERS.claude.type,'anthropic_api');assert.equal(config.API_PROVIDERS.claude.enabled,false);
   assert.equal(config.API_PROVIDERS['gemini'].type,'gemini_api');
-  assert.equal(agents.muse.enabled,true);assert.equal(agents.muse.type,'muse');
+  assert.equal(agents.clauderoutine.enabled,true);assert.equal(agents.clauderoutine.type,'claude_routine');
+  assert.throws(()=>nativeConfiguration(config,'clauderoutine'));
+  assert.equal(agents.claudeduet.enabled,true);assert.equal(agents.claudeduet.type,'claudeduet');
+  assert.equal(agents.claudeduet.capabilities.image_input,false);
+  assert.equal(agents.claudeduet.poll,undefined);
+  assert.equal(agents.spark.enabled,false);assert.equal(agents.spark.type,'gemini_spark');
+  assert.equal(agents.spark.capabilities.image_input,false);
   assert.equal(agents.muse.url,undefined);
   assert.equal(agents.muse.key_env,undefined);
   assert.equal(agents.grokbot.url,undefined);assert.equal(agents.grokbot.key_env,undefined);
   assert.throws(()=>nativeConfiguration(config,'grokbot'));
   assert.throws(()=>nativeConfiguration(config,'claudeduet'));
+  assert.throws(()=>nativeConfiguration(config,'spark'));
   assert.throws(()=>nativeConfiguration(config,'muse'));
   const enabled={AGENT_PROVIDERS:{claudeduet:{type:'claudeduet',enabled:true},muse:{type:'muse',enabled:true}}};
   assert.throws(()=>nativeConfiguration(enabled,'claudeduet'));
