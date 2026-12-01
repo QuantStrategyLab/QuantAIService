@@ -24,16 +24,32 @@
     "PROJECT_CONTEXTS": {},
     "PROJECT_POLICIES": {},
     "AGENT_PROVIDERS": {
-      "muse": {
-        "type": "muse",
-        "enabled": true
-      },
-      "grokbot": {
-        "type": "grok_webhook",
-        "enabled": false
+      "clauderoutine": {
+        "type": "claude_routine",
+        "enabled": true,
+        "url": "https://api.anthropic.com/v1/claude_code/routines/trig_CONFIGURE/fire",
+        "key_env": "AI_SERVICE_CLAUDE_ROUTINE_KEY"
       },
       "claudeduet": {
         "type": "claudeduet",
+        "enabled": true,
+        "capabilities": {
+          "image_input": false
+        }
+      },
+      "spark": {
+        "type": "gemini_spark",
+        "enabled": false,
+        "capabilities": {
+          "image_input": false
+        }
+      },
+      "muse": {
+        "type": "muse",
+        "enabled": false
+      },
+      "grokbot": {
+        "type": "grok_webhook",
         "enabled": false
       },
       "dot": {
