@@ -61,6 +61,11 @@ DOMAIN_CONFIGS: dict[str, dict[str, str]] = {
     },
 }
 
+# Domains whose upstream drift-check workflows are intentionally paused/frozen.
+# Recorded as explicit not_configured so health_cycle and daily_briefing skip
+# them without raising trusted_artifact_unavailable operational noise.
+NOT_CONFIGURED_DOMAINS: frozenset[str] = frozenset({"cn_equity", "crypto"})
+
 _TRUSTED_EVENTS = frozenset({"schedule", "workflow_dispatch"})
 _SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 _PROFILE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
@@ -1053,6 +1058,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     statuses: dict[str, dict[str, Any]] = {}
     rate_limit_error: LifecycleArtifactError | None = None
     for domain in domains:
+        if domain in NOT_CONFIGURED_DOMAINS:
+            statuses[domain] = {"status": "not_configured", "profiles": []}
+            continue
         if rate_limit_error is not None:
             statuses[domain] = _domain_error_status(
                 rate_limit_error,
@@ -1083,7 +1091,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "schema_version": "quant_monitor_lifecycle_artifact_status.v1",
         "as_of": now.isoformat(),
         "domains": statuses,
-        "ok": all(status.get("status") == "ready" for status in statuses.values()),
+        "ok": bool(statuses) and all(
+            status.get("status") in {"ready", "not_configured"}
+            for status in statuses.values()
+        ),
     }
     if shared_upstream is not None:
         summary["shared_upstream"] = shared_upstream
