@@ -1,0 +1,3 @@
+[submodule "cloudflare/task-service/vendor/ai-task-service"]
+	path = cloudflare/task-service/vendor/ai-task-service
+	url = https://github.com/CodeGovernanceLab/AiTaskService.git

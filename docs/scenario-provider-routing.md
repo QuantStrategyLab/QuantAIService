@@ -17,7 +17,7 @@ Python validates the document, inherits category defaults, and runs scenario rou
 | [`config/quant.example.json`](../config/quant.example.json) | Example project policy with `routing` |
 | [`src/quant_ai_service/task_routing.v1.schema.json`](../src/quant_ai_service/task_routing.v1.schema.json) | Compatible `task.routing.v1` schema with stricter QAS checks |
 | [`src/quant_ai_service/task_routing.py`](../src/quant_ai_service/task_routing.py) | Offline load / referential checks / complexity helper |
-| [`cloudflare/task-service/src/routing.mjs`](../cloudflare/task-service/src/routing.mjs) | Worker runtime: validate registry, resolve complexity, decide provider |
+| [`cloudflare/task-service/src/routing.mjs`](https://github.com/CodeGovernanceLab/AiTaskService/blob/main/src/routing.mjs) | Worker runtime: validate registry, resolve complexity, decide provider |
 
 ## Category tree
 

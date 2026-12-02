@@ -15,7 +15,7 @@ QuantAIService 使用与私有路由服务共享的 `task.routing.v1` 注册契�
 | [`config/quant.example.json`](../config/quant.example.json) | 含 `routing` 的示例项目策略 |
 | [`src/quant_ai_service/task_routing.v1.schema.json`](../src/quant_ai_service/task_routing.v1.schema.json) | 兼容路由契约并保留 QAS 检查的 `task.routing.v1` schema |
 | [`src/quant_ai_service/task_routing.py`](../src/quant_ai_service/task_routing.py) | 离线加载 / 引用检查 / 复杂度辅助 |
-| [`cloudflare/task-service/src/routing.mjs`](../cloudflare/task-service/src/routing.mjs) | Worker 运行时：校验注册表、解析复杂度、选定 provider |
+| [`cloudflare/task-service/src/routing.mjs`](https://github.com/CodeGovernanceLab/AiTaskService/blob/main/src/routing.mjs) | Worker 运行时：校验注册表、解析复杂度、选定 provider |
 
 ## 类别树
 

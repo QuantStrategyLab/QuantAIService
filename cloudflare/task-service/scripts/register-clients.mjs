@@ -11,7 +11,7 @@ const index=args.indexOf('--namespace-id'),namespace=index<0?'':args[index+1];
 if(remote&&!/^[a-f0-9]{32}$/.test(namespace))throw Error('exact approved OAuth namespace id required');
 await mkdir('.local',{recursive:true});
 try{await access('.local/client-registration.json');throw Error('Existing registration plan: read back instead of generating or blindly retrying.');}catch(e){if(e.code!=='ENOENT')throw e;}
-const code=(await build({entryPoints:['test/bootstrap-clients.mjs'],bundle:true,format:'esm',platform:'browser',write:false,external:['cloudflare:*']})).outputFiles[0].text;
+const code=(await build({entryPoints:['vendor/ai-task-service/test/bootstrap-clients.mjs'],bundle:true,format:'esm',platform:'browser',write:false,external:['cloudflare:*']})).outputFiles[0].text;
 const mf=new Miniflare({cf:false,modules:true,script:code,compatibilityDate:'2026-07-30',kvNamespaces:['OAUTH_KV'],bindings:{ORGANIZATION:config.organization,PROJECT_ID:config.PROJECT_ID,PUBLIC_ORIGIN:config.PUBLIC_ORIGIN},outboundService:()=>{throw Error('no network during registration generation');}});
 try{
  const entries=await (await mf.getWorker()).register();

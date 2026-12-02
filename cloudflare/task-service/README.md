@@ -112,3 +112,6 @@ Before a worker claims a Dot task, only persisted events exist with no running e
 ### Agent Slots (`clauderoutine`, `claudeduet`, `muse`, `grokbot`, `gemini_spark`, `dot`)
 
 See [agent providers](../../docs/agent-providers.md) for slot configuration and admission steps. Reference configurations enable `clauderoutine` (push, Claude Code Routine API) first and `claudeduet` (pull, hourly schedule) as the ordered fallback. `muse`, `grokbot`, `gemini_spark`, and `dot` remain `enabled: false` without URLs or secret bindings; `gemini_spark` also requires a manual confirmation for every write tool call, so it is never listed in a scenario. Scheduled polling (`poll_muse_tasks` / `muse_poll_seconds`) is retired. Terminal task states can notify callers asynchronously via `COMPLETION_WEBHOOKS`. Disabled `dot_events`, `grok_webhook`, and `muse` slots fail closed until explicitly configured and enabled. Claude Duet does not share Claude Code Routine tokens, and Muse never spawns from Cursor Cloud Agents.
+
+Core Cloudflare Worker runtime is maintained in `CodeGovernanceLab/AiTaskService` and pinned via `vendor/ai-task-service`.
+Run `git submodule update --init --recursive` before `npm ci`, `npm run build`, or `npm test` on a fresh checkout.
