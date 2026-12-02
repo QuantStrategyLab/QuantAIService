@@ -474,3 +474,136 @@ class AnthropicAPIProvider:
 
     def cancel(self, handle):
         return None
+
+
+_OPENCODE_MODEL_PATTERN = r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$'
+DEFAULT_OPENCODE_GO_BASE_URL = 'https://opencode.ai/inference/go/openai/v1'
+
+
+def _matches_opencode_model(configured, reported):
+    if not isinstance(configured, str) or not configured or not isinstance(reported, str):
+        return False
+    expected = configured.removeprefix('opencode-go/')
+    actual = reported.removeprefix('opencode-go/')
+    return matches_model(expected, actual)
+
+
+class OpenCodeGoAPIProvider:
+    """Opt-in OpenCode Go OpenAI-compatible structured-output API route."""
+    mode = 'api'
+
+    def __init__(self, key_client, *, model, api_usage_authorized=False,
+                 base_url=DEFAULT_OPENCODE_GO_BASE_URL, max_output_tokens=4096,
+                 timeout_seconds=90, tier_models=None, transport=None):
+        import re
+        from urllib.parse import urlsplit
+        if api_usage_authorized is not True:
+            raise ValueError('explicit OpenCode Go API usage authorization is required')
+        if not isinstance(model, str) or re.fullmatch(_OPENCODE_MODEL_PATTERN, model) is None:
+            raise ValueError('a fixed OpenCode Go model identifier is required')
+        if type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 32768:
+            raise ValueError('invalid inference output limit')
+        if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 180:
+            raise ValueError('invalid inference timeout')
+        parsed = urlsplit(base_url if isinstance(base_url, str) else '')
+        if (parsed.scheme != 'https' or not parsed.hostname or parsed.username
+                or parsed.password or parsed.query or parsed.fragment):
+            raise ValueError('OpenCode Go base_url must be a clean HTTPS URL')
+        self._key_client = key_client
+        self._model = model
+        self._base_url = f'{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip("/")}'
+        self._max_output_tokens = max_output_tokens
+        self._timeout_seconds = timeout_seconds
+        self._tier_models = self._validate_opencode_tier_models(tier_models)
+        self._transport = transport or PublicHTTPS()
+
+    @staticmethod
+    def _validate_opencode_tier_models(tier_models):
+        import re
+        if tier_models is None:
+            return None
+        if not isinstance(tier_models, dict) or set(tier_models) != {'simple', 'standard', 'complex'}:
+            raise ValueError('OpenCode Go tier_models must define simple, standard and complex')
+        cleaned = {}
+        for tier, candidates in tier_models.items():
+            if not isinstance(candidates, list) or not 1 <= len(candidates) <= 8:
+                raise ValueError('OpenCode Go tier_models candidates must be a short list')
+            for candidate in candidates:
+                if not isinstance(candidate, str) or re.fullmatch(_OPENCODE_MODEL_PATTERN, candidate) is None:
+                    raise ValueError('invalid OpenCode Go tier model identifier')
+            cleaned[tier] = list(candidates)
+        return cleaned
+
+    def submit(self, request, *, task_id, owner):
+        del owner
+        expected_model = _validate_request_model_and_effort(
+            request, self._model, tier_models=self._tier_models,
+        )
+        key = _require_secret(self._key_client, 'OpenCode Go API key is required')
+        content = _build_content(
+            request,
+            image_part=lambda m: {'type': 'image_url', 'image_url': {'url': f"data:{m['mime_type']};base64,{m['base64']}"}},
+            text_part=lambda text: {'type': 'text', 'text': text},
+        )
+        body = {
+            'model': expected_model,
+            'messages': [{'role': 'user', 'content': content}],
+            'max_tokens': self._max_output_tokens,
+            'response_format': {
+                'type': 'json_schema',
+                'json_schema': {'name': 'task_result', 'schema': request['output_schema'], 'strict': True},
+            },
+        }
+        if 'reasoning_effort' in request:
+            body['reasoning_effort'] = request['reasoning_effort']
+        timeout = min(self._timeout_seconds, request.get('timeout_seconds', self._timeout_seconds))
+        reply = self._transport.request(
+            self._base_url + '/chat/completions',
+            headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key},
+            body=json_body(body), timeout=timeout,
+        )
+        if reply.status in {400, 401, 403, 404, 422, 429}:
+            raise SubmissionRejected('inference was rejected')
+        if reply.status != 200:
+            raise RuntimeError('inference acceptance is unknown')
+        try:
+            response = _strict_json(reply.body)
+        except (ValueError, TypeError, UnicodeError):
+            raise RuntimeError('invalid inference receipt') from None
+        if not isinstance(response, dict):
+            raise RuntimeError('invalid inference receipt')
+        if not _matches_opencode_model(expected_model, response.get('model')):
+            return _failed_reply(task_id, 'mismatch' if response.get('model') else 'unavailable')
+        choices = response.get('choices')
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return _failed_reply(task_id, 'provider_reported')
+        choice = choices[0]
+        message = choice.get('message')
+        text = message.get('content') if isinstance(message, dict) else None
+        if choice.get('finish_reason') != 'stop' or not isinstance(text, str) or not text.strip():
+            return _failed_reply(task_id, 'provider_reported')
+        try:
+            output = _strict_json(text.encode('utf-8'))
+        except (ValueError, TypeError, UnicodeError):
+            return _failed_reply(task_id, 'provider_reported')
+        if not isinstance(output, dict):
+            return _failed_reply(task_id, 'provider_reported')
+        safe_usage = _extract_usage(
+            response.get('usage', {}),
+            (('prompt_tokens', 'input_tokens'), ('completion_tokens', 'output_tokens'),
+             ('total_tokens', 'total_tokens')),
+        )
+        return {
+            'task_id': task_id,
+            'status': 'completed',
+            'output': output,
+            'model': expected_model,
+            'model_verification': 'provider_reported',
+            'usage': safe_usage,
+        }
+
+    def poll(self, handle):
+        return ProviderReply(handle['status'], handle.get('output'))
+
+    def cancel(self, handle):
+        return None

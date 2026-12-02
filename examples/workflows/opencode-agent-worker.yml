@@ -1,0 +1,101 @@
+# Reusable GitHub Actions workflow template for headless OpenCode Go API tasks.
+# Copy into an organization-scoped worker repository and bind protected secrets.
+# No coding CLI, shell tool, or repository write permission is granted to the model.
+name: OpenCode Go Agent Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: Task identifier from the task service
+        required: true
+        type: string
+      project:
+        description: Admitted owner/repository identifier
+        required: true
+        type: string
+      revision:
+        description: Expected task revision
+        required: true
+        type: string
+      change:
+        description: Wake event kind
+        required: false
+        default: requested
+        type: string
+      resource:
+        description: Approved task service MCP endpoint URL
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      task_id:
+        required: true
+        type: string
+      project:
+        required: true
+        type: string
+      revision:
+        required: true
+        type: string
+      change:
+        required: false
+        default: requested
+        type: string
+      resource:
+        required: true
+        type: string
+    secrets:
+      AI_SERVICE_MCP_TOKEN:
+        required: true
+      AI_SERVICE_OPENCODE_GO_API_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  run-task:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout service package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install service runtime
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --no-cache-dir -e .
+
+      - name: Verify approved MCP resource
+        env:
+          INPUT_RESOURCE: ${{ inputs.resource }}
+          APPROVED_RESOURCE: ${{ vars.AI_SERVICE_TASK_RESOURCE }}
+        run: |
+          if [ -z "$APPROVED_RESOURCE" ]; then
+            echo "vars.AI_SERVICE_TASK_RESOURCE must be configured by repository admins" >&2
+            exit 1
+          fi
+          if [ -n "$INPUT_RESOURCE" ] && [ "$INPUT_RESOURCE" != "$APPROVED_RESOURCE" ]; then
+            echo "caller resource does not match approved vars.AI_SERVICE_TASK_RESOURCE" >&2
+            exit 1
+          fi
+
+      - name: Execute API-only OpenCode Go agent loop
+        env:
+          AI_SERVICE_TASK_ID: ${{ inputs.task_id }}
+          AI_SERVICE_TASK_PROJECT: ${{ inputs.project }}
+          AI_SERVICE_TASK_RESOURCE: ${{ vars.AI_SERVICE_TASK_RESOURCE }}
+          AI_SERVICE_ATTEMPT_ID: opencode-${{ github.run_id }}
+          AI_SERVICE_MCP_TOKEN: ${{ secrets.AI_SERVICE_MCP_TOKEN }}
+          AI_SERVICE_OPENCODE_GO_API_KEY: ${{ secrets.AI_SERVICE_OPENCODE_GO_API_KEY }}
+          AI_SERVICE_OPENCODE_BASE_URL: ${{ vars.AI_SERVICE_OPENCODE_BASE_URL }}
+          AI_SERVICE_OPENCODE_FALLBACK_MODELS: ${{ vars.AI_SERVICE_OPENCODE_FALLBACK_MODELS }}
+        run: .venv/bin/python -m ai_service.opencode_agent
