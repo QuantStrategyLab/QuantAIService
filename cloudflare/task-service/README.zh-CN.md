@@ -118,3 +118,5 @@ Dot agent 在 worker 领取前仅有持久化事件，没有正在执行的工�
 ### Agent 槽位（`clauderoutine`、`claudeduet`、`muse`、`grokbot`、`gemini_spark`、`dot`）
 
 配置与准入步骤见 [agent providers](../../docs/agent-providers.md)。参考配置优先启用 `clauderoutine`（推送，Claude Code Routine API），并以 `claudeduet`（拉取，每小时调度）作为有序回退。`muse`、`grokbot`、`gemini_spark` 与 `dot` 保持 `enabled: false` 且不填 URL/Secret；`gemini_spark` 的每次写入工具调用还需人工确认，因此不出现在任何场景中。`poll_muse_tasks` / `muse_poll_seconds` 定时轮询已停用。终态任务可经 `COMPLETION_WEBHOOKS` 异步通知调用方。未显式启用的 `dot_events`、`grok_webhook` 与 `muse` 槽位在提交前与路由阶段默认关闭。Claude Duet 不复用 Claude Code Routine token，禁止 Cursor Cloud Agents 拉起 Muse。
+
+Core Cloudflare Worker runtime is maintained in `CodeGovernanceLab/AiTaskService` and pinned via `vendor/ai-task-service`.
