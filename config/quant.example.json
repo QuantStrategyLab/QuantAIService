@@ -13,9 +13,29 @@
     }
   },
   "providers": {
+    "opencode": {
+      "type": "github_dispatch",
+      "enabled": true,
+      "url": "https://api.github.com/repos/example-org/ExampleProject/actions/workflows/opencode-agent.yml/dispatches",
+      "ref": "main",
+      "key_env": "AI_SERVICE_GITHUB_DISPATCH_TOKEN",
+      "capabilities": {
+        "image_input": false
+      }
+    },
+    "opencode-go": {
+      "type": "opencode_go",
+      "enabled": false,
+      "api_usage_authorized": false,
+      "base_url": "https://opencode.ai/inference/go/openai/v1",
+      "model": "CONFIGURE_APPROVED_OPENCODE_MODEL",
+      "key_env": "AI_SERVICE_OPENCODE_GO_API_KEY",
+      "max_output_tokens": 4096,
+      "timeout_seconds": 90
+    },
     "clauderoutine": {
       "type": "claude_routine",
-      "enabled": true,
+      "enabled": false,
       "url": "https://api.anthropic.com/v1/claude_code/routines/trig_CONFIGURE/fire",
       "key_env": "AI_SERVICE_CLAUDE_ROUTINE_KEY"
     },
@@ -81,14 +101,16 @@
   "projects": {
     "example-org/ExampleResearch": {
       "providers": {
-        "agent": "clauderoutine",
+        "agent": "opencode",
         "agent:clauderoutine": "clauderoutine",
         "agent:claudeduet": "claudeduet",
-        "api": "openai",
+        "api": "opencode-go",
         "api:openai": "openai",
         "api:claude": "claude",
         "api:gemini": "gemini",
-        "api:chatgpt-plan": "chatgpt-plan"
+        "api:chatgpt-plan": "chatgpt-plan",
+        "agent:opencode": "opencode",
+        "api:opencode-go": "opencode-go"
       },
       "models": {
         "clauderoutine": [
@@ -119,6 +141,14 @@
           "configured-chatgpt-plan",
           "configured-chatgpt-plan-fast",
           "configured-chatgpt-plan-strong"
+        ],
+        "opencode": [
+          "configured-opencode",
+          "configured-opencode-fast",
+          "configured-opencode-strong"
+        ],
+        "opencode-go": [
+          "CONFIGURE_APPROVED_OPENCODE_MODEL"
         ]
       },
       "max_active": 2,
@@ -156,8 +186,7 @@
             "category": "quant_review",
             "mode": "agent",
             "providers": [
-              "clauderoutine",
-              "claudeduet"
+              "opencode"
             ],
             "matching": {
               "hints": [
@@ -189,8 +218,7 @@
             "category": "quant_review",
             "mode": "agent",
             "providers": [
-              "clauderoutine",
-              "claudeduet"
+              "opencode"
             ],
             "matching": {
               "hints": [
@@ -204,11 +232,8 @@
             "category": "quant_research",
             "mode": "auto",
             "providers": [
-              "openai",
-              "claude",
-              "gemini",
-              "clauderoutine",
-              "claudeduet"
+              "opencode-go",
+              "opencode"
             ],
             "matching": {
               "hints": [
@@ -223,8 +248,7 @@
             "category": "quant_ops",
             "mode": "agent",
             "providers": [
-              "clauderoutine",
-              "claudeduet"
+              "opencode"
             ],
             "matching": {
               "hints": [
@@ -240,11 +264,8 @@
             "category": "quant_signals",
             "mode": "auto",
             "providers": [
-              "openai",
-              "claude",
-              "gemini",
-              "clauderoutine",
-              "claudeduet"
+              "opencode-go",
+              "opencode"
             ],
             "matching": {
               "hints": [
@@ -258,9 +279,7 @@
             "category": "quant_notify",
             "mode": "api",
             "providers": [
-              "openai",
-              "claude",
-              "gemini"
+              "opencode-go"
             ],
             "matching": {
               "hints": [
@@ -274,9 +293,7 @@
             "category": "quant_notify",
             "mode": "api",
             "providers": [
-              "openai",
-              "claude",
-              "gemini"
+              "opencode-go"
             ],
             "matching": {
               "hints": [
@@ -290,9 +307,7 @@
             "category": "quant_notify",
             "mode": "api",
             "providers": [
-              "openai",
-              "claude",
-              "gemini"
+              "opencode-go"
             ],
             "matching": {
               "hints": [
@@ -332,6 +347,14 @@
             "chatgpt-plan": {
               "model": "configured-chatgpt-plan-fast",
               "reasoning_effort": "low"
+            },
+            "opencode": {
+              "model": "configured-opencode-fast",
+              "reasoning_effort": "low"
+            },
+            "opencode-go": {
+              "model": "CONFIGURE_APPROVED_OPENCODE_MODEL",
+              "reasoning_effort": "low"
             }
           },
           "standard": {
@@ -361,6 +384,14 @@
             },
             "chatgpt-plan": {
               "model": "configured-chatgpt-plan",
+              "reasoning_effort": "medium"
+            },
+            "opencode": {
+              "model": "configured-opencode",
+              "reasoning_effort": "medium"
+            },
+            "opencode-go": {
+              "model": "CONFIGURE_APPROVED_OPENCODE_MODEL",
               "reasoning_effort": "medium"
             }
           },
@@ -392,6 +423,14 @@
             "chatgpt-plan": {
               "model": "configured-chatgpt-plan-strong",
               "reasoning_effort": "high"
+            },
+            "opencode": {
+              "model": "configured-opencode-strong",
+              "reasoning_effort": "high"
+            },
+            "opencode-go": {
+              "model": "CONFIGURE_APPROVED_OPENCODE_MODEL",
+              "reasoning_effort": "high"
             }
           }
         },
@@ -406,6 +445,20 @@
     }
   },
   "grants": [
+    {
+      "issuer": "https://CONFIGURE_IDENTITY_PROVIDER",
+      "subject": "CONFIGURE_OPENCODE_CONNECTION_SUBJECT",
+      "identity": "quant-opencode",
+      "provider": "opencode",
+      "scopes": [
+        "tasks:read",
+        "tasks:work"
+      ],
+      "owner": "example-org",
+      "claims": {
+        "azp": "CONFIGURE_OPENCODE_CLIENT"
+      }
+    },
     {
       "issuer": "https://CONFIGURE_IDENTITY_PROVIDER",
       "subject": "CONFIGURE_CLAUDEROUTINE_CONNECTION_SUBJECT",

@@ -31,13 +31,21 @@ DEFAULT_HEURISTICS = {
 }
 
 
+def normalize_mode(mode: str) -> str:
+    if mode == 'sync':
+        return 'api'
+    if mode == 'async':
+        return 'agent'
+    return mode
+
+
 def resolve_scenario_mode(scenario: Mapping[str, Any], tier: str) -> str:
     """Resolve concrete execution mode ('api' or 'agent') for a scenario and tier."""
     mode = scenario['mode']
     if mode != 'auto':
-        return mode
+        return normalize_mode(mode)
     by_tier = scenario.get('mode_by_tier') or {}
-    return by_tier.get(tier, DEFAULT_MODE_BY_TIER[tier])
+    return normalize_mode(by_tier.get(tier, DEFAULT_MODE_BY_TIER[tier]))
 
 _ACCOUNT_PATTERNS = (
     re.compile(r'\bacct_[A-Za-z0-9_-]+\b'),

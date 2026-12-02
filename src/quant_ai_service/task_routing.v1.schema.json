@@ -78,15 +78,15 @@
           "type": "string",
           "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
         },
-        "mode": {"enum": ["agent", "api", "auto"]},
+        "mode": {"enum": ["agent", "api", "sync", "async", "auto"]},
         "mode_by_tier": {
           "type": "object",
           "minProperties": 1,
           "additionalProperties": false,
           "properties": {
-            "simple": {"enum": ["agent", "api"]},
-            "standard": {"enum": ["agent", "api"]},
-            "complex": {"enum": ["agent", "api"]}
+            "simple": {"enum": ["agent", "api", "sync", "async"]},
+            "standard": {"enum": ["agent", "api", "sync", "async"]},
+            "complex": {"enum": ["agent", "api", "sync", "async"]}
           }
         },
         "providers": {

@@ -94,3 +94,48 @@ class ClaudeRoutineProvider(GrokWebhookProvider):
             raise RuntimeError('routine acceptance unknown')
         if reply.status != 200:
             raise SubmissionRejected('native routine rejected the trigger')
+
+
+class GitHubDispatchProvider(WebhookTriggerProvider):
+    """GitHub Actions workflow_dispatch outbound trigger for headless agent workers."""
+    acceptance = 'workflow_dispatched'
+
+    def __init__(self, webhook_url, key, task_resource, *, ref='main', transport=None):
+        import re
+        parsed = urlsplit(webhook_url)
+        path_re = r'/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/workflows/[A-Za-z0-9_.-]+/dispatches'
+        if (parsed.scheme != 'https' or parsed.netloc != 'api.github.com'
+                or re.fullmatch(path_re, parsed.path) is None
+                or parsed.query or parsed.fragment):
+            raise ValueError('GitHub dispatch must use the official workflow_dispatch endpoint')
+        if (not isinstance(ref, str)
+                or re.fullmatch(r'[A-Za-z0-9._/-]{1,128}', ref) is None
+                or '..' in ref or ref.startswith('/') or ref.endswith('/')):
+            raise ValueError('invalid GitHub dispatch ref')
+        self._ref = ref
+        super().__init__(webhook_url, key, task_resource, transport=transport)
+
+    def notify(self, *, task_id, owner, change, revision, handle=None):
+        inputs = {
+            'task_id': str(task_id),
+            'project': str(owner),
+            'revision': str(revision),
+            'change': str(change),
+            'resource': str(self._resource),
+        }
+        reply = self._transport.request(
+            self._url,
+            headers={
+                'Accept': 'application/vnd.github+json',
+                'Content-Type': 'application/json',
+                'Authorization': 'Bearer ' + self._key,
+                'X-GitHub-Api-Version': '2022-11-28',
+                'User-Agent': 'ai-task-service',
+            },
+            body=json_body({'ref': self._ref, 'inputs': inputs}),
+        )
+        if reply.status >= 500:
+            raise RuntimeError('agent trigger acceptance unknown')
+        if not (200 <= reply.status < 300):
+            raise SubmissionRejected('GitHub workflow dispatch rejected the trigger')
+
