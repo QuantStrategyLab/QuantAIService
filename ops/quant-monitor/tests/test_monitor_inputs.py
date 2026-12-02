@@ -374,6 +374,43 @@ class SourceSummaryTests(unittest.TestCase):
                 (path / 'binance-report-source.json').write_text(json.dumps(archive))
                 self.assertEqual(inputs._source_readiness_summary(root)['source_readiness'], 'unknown')
 
+    def test_not_configured_paused_domains_do_not_degrade_source_readiness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'monitor/data/lifecycle-artifacts'
+            path.mkdir(parents=True)
+            now = datetime.now(timezone.utc)
+            lifecycle = {
+                'schema_version': 'quant_monitor_lifecycle_artifact_status.v1',
+                'as_of': now.isoformat(),
+                'domains': {
+                    'cn_equity': {'status': 'not_configured', 'profiles': []},
+                    'hk_equity': {'status': 'ready'},
+                    'us_equity': {'status': 'ready'},
+                    'crypto': {'status': 'not_configured', 'profiles': []},
+                },
+            }
+            archive = {
+                'schema_version': 'quant_monitor_binance_report_source.v1',
+                'as_of': now.isoformat(),
+                'status': 'ready',
+                'stream_id': 'test',
+            }
+            (path / 'status.json').write_text(json.dumps(lifecycle))
+            (path / 'binance-report-source.json').write_text(json.dumps(archive))
+            env = {
+                'BINANCE_REPORT_ARCHIVE_URI': 'gs://example-bucket/test',
+                'BINANCE_REPORT_ARCHIVE_STREAM_ID': 'test',
+                'BINANCE_REPORT_ARCHIVE_ACCOUNT_SCOPE_SHA256': 'a' * 64,
+            }
+            with patch.dict(os.environ, env, clear=True):
+                summary = inputs._source_readiness_summary(root)
+                self.assertEqual(summary['source_readiness'], 'ready')
+                self.assertEqual(summary['source_counts'], {'ready': 3, 'error': 0, 'unknown': 0})
+                lifecycle['domains']['crypto'] = {'status': 'not_configured', 'profiles': ['unexpected']}
+                (path / 'status.json').write_text(json.dumps(lifecycle))
+                self.assertEqual(inputs._source_readiness_summary(root)['source_readiness'], 'unknown')
+
     def test_archive_failure_is_visible_after_refresh_and_commit(self):
         import types
         from sync_binance_live_runs import BinanceLiveRunsError
