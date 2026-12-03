@@ -13,7 +13,7 @@ permissions: {}
 
 jobs:
   deploy:
-    uses: CodeGovernanceLab/CloudDeployKit/.github/workflows/cloudflare-worker-deploy.yml@892f008e0d64332721775f7b2b8d4047c1533d15
+    uses: CodeGovernanceLab/CloudDeployKit/.github/workflows/cloudflare-worker-deploy.yml@5a41207304d8f3bae9e6c47741efc2ca2d8913de
     permissions:
       contents: read
     with:
@@ -22,6 +22,7 @@ jobs:
       environment: web-production
       concurrency_group: quant-ai-task-service-cloudflare-deploy
       working_directory: cloudflare/task-service
+      submodules: "true"
       config_file: wrangler.local.jsonc
       materialize_config: true
       test_command: npm test
