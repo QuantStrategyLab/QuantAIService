@@ -19,7 +19,49 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_MONITOR_ROOT_DIR = str(Path(__file__).resolve().parents[1])
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+for _import_root in (_SCRIPTS_DIR, _MONITOR_ROOT_DIR):
+    if _import_root not in sys.path:
+        sys.path.insert(0, _import_root)
+
+from _health_cycle_alerts import (  # noqa: E402
+    _GITHUB_UPSTREAM_CODES as _GITHUB_UPSTREAM_CODES,
+    _OPERATIONAL_ERROR_CODES as _OPERATIONAL_ERROR_CODES,
+    _SAFE_RESET_AT as _SAFE_RESET_AT,
+    _SAFE_TOKEN as _SAFE_TOKEN,
+    _STATUS_FILE_REASONS as _STATUS_FILE_REASONS,
+    _alert_fingerprint as _alert_fingerprint,
+    _build_alert_body as _build_alert_body,
+    _format_data_error_alerts as _format_data_error_alerts,
+    _health_telegram_chat_ids as _health_telegram_chat_ids,
+)
+from _health_cycle_rehearsal import (  # noqa: E402
+    _OPERATIONAL_DIAGNOSIS_SOURCE_REPOSITORY as _OPERATIONAL_DIAGNOSIS_SOURCE_REPOSITORY,
+    _RehearsalPaths as _RehearsalPaths,
+    _RehearsalState as _RehearsalState,
+    _check_rehearsal_record as _check_rehearsal_record,
+    _check_rehearsal_subscription as _check_rehearsal_subscription,
+    _cleanup_rehearsal_subscription as _cleanup_rehearsal_subscription,
+    _finalize_rehearsal_result as _finalize_rehearsal_result,
+    _is_nonempty_str as _is_nonempty_str,
+    _prepare_rehearsal_context as _prepare_rehearsal_context,
+    _read_bound_receipt as _read_bound_receipt,
+    _reconcile_submitted_rehearsal as _reconcile_submitted_rehearsal,
+    _rehearsal_creation as _rehearsal_creation,
+    _rehearsal_subscription as _rehearsal_subscription,
+    _resolve_rehearsal_binding as _resolve_rehearsal_binding,
+    _submit_rehearsal_task as _submit_rehearsal_task,
+    run_historical_diagnosis_rehearsal as _run_historical_diagnosis_rehearsal,
+)
+
+
+def run_historical_diagnosis_rehearsal(**kwargs: Any) -> dict[str, Any]:
+    """Q04's fixed synthetic caller; delegates with live module clock."""
+    return _run_historical_diagnosis_rehearsal(
+        now_fn=lambda: datetime.now(timezone.utc),
+        **kwargs,
+    )
 
 DOMAINS = ("cn_equity", "hk_equity", "us_equity", "crypto")
 SCORE_ALERT = 60.0
@@ -34,28 +76,6 @@ _ALERT_STATE_LOCK_DEPTH = threading.local()
 _CLOUD_CHECKPOINT = threading.local()
 _ARTIFACT_STATUS_RELATIVE_PATH = Path("data/lifecycle-artifacts/status.json")
 _ARTIFACT_STATUS_SCHEMA = "quant_monitor_lifecycle_artifact_status.v1"
-_SAFE_TOKEN = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,99}$")
-_OPERATIONAL_ERROR_CODES = frozenset({
-    "artifact_sync_status_unavailable",
-    "artifact_sync_unexpected",
-    "consumer_path_conflict",
-    "drift_data_unavailable",
-    "github_api_invalid",
-    "github_api_rate_limit",
-    "github_api_unavailable",
-    "monitor_data_unavailable",
-    "trusted_artifact_unavailable",
-})
-_GITHUB_UPSTREAM_CODES = frozenset({
-    "github_api_invalid",
-    "github_api_rate_limit",
-    "github_api_unavailable",
-})
-_STATUS_FILE_REASONS = frozenset({
-    "artifact_status_missing", "artifact_status_read_failed", "artifact_status_invalid",
-    "artifact_status_stale", "artifact_status_future",
-})
-_SAFE_RESET_AT = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:+.\-Z]{8,32}$")
 _LIVE_STREAM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _BINANCE_LIVE_PROFILE = "crypto_live_pool_rotation"
 _LIVE_MAX_LAG = timedelta(hours=2)
@@ -70,15 +90,10 @@ _OPERATIONAL_ERROR_TYPES = frozenset({
     "TypeError",
     "ValueError",
 })
-_OPERATIONAL_DIAGNOSIS_SOURCE_REPOSITORY = "QuantStrategyLab/QuantAIService"
 
 
 def _is_hex64(value: Any) -> bool:
     return isinstance(value, str) and _EVENT_ID_RE.fullmatch(value) is not None
-
-
-def _is_nonempty_str(value: Any) -> bool:
-    return isinstance(value, str) and bool(value)
 
 
 def _is_bounded_str(value: Any, *, max_len: int = 200, no_space: bool = False) -> bool:
@@ -600,140 +615,6 @@ def _load_lifecycle_artifact_status(
     ]
 
 
-def _format_data_error_alerts(
-    data_errors: list[dict[str, Any]],
-) -> tuple[list[str], list[str]]:
-    """Build Telegram lines/identities; compress shared GitHub upstream roots."""
-
-    notify_lines: list[str] = []
-    alert_identities: list[str] = []
-    shared_groups: dict[str, list[dict[str, Any]]] = {}
-    status_groups: dict[str, list[dict[str, Any]]] = {}
-    remainder: list[dict[str, Any]] = []
-
-    for error in data_errors:
-        shared = str(error.get("shared_root_cause") or "")
-        code = str(error.get("code") or "")
-        reason = str(error.get("reason_code") or code)
-        if shared in _STATUS_FILE_REASONS and code == "artifact_sync_status_unavailable" and reason == shared:
-            status_groups.setdefault(shared, []).append(error)
-        elif shared in _GITHUB_UPSTREAM_CODES or (
-            shared
-            and _SAFE_TOKEN.fullmatch(shared)
-            and (code in _GITHUB_UPSTREAM_CODES or reason in _GITHUB_UPSTREAM_CODES)
-        ):
-            shared_groups.setdefault(shared or reason, []).append(error)
-        else:
-            remainder.append(error)
-
-    for reason, group in sorted(status_groups.items()):
-        domains = ",".join(sorted(str(item.get("domain") or "") for item in group))
-        notify_lines.append(f"[artifact_status] artifact_sync_status_unavailable reason={reason} domains={domains}")
-        # Preserve the previous per-domain identity despite the grouped display.
-        alert_identities.extend(
-            f"data_error:{item.get('domain') or ''}:artifact_sync_status_unavailable:{item.get('error_type') or ''}"
-            for item in group
-        )
-
-    for shared_key, group in sorted(shared_groups.items()):
-        domains = ",".join(sorted(str(item.get("domain") or "") for item in group))
-        sample = group[0]
-        reason = str(sample.get("reason_code") or sample.get("code") or shared_key)
-        if reason not in _OPERATIONAL_ERROR_CODES:
-            reason = shared_key if shared_key in _OPERATIONAL_ERROR_CODES else "github_api_unavailable"
-        line = (
-            f"[github_api_upstream] {reason} domains={domains} "
-            "(not a strategy/trading signal)"
-        )
-        reset_at = sample.get("rate_limit_reset_at")
-        if isinstance(reset_at, str) and _SAFE_RESET_AT.fullmatch(reset_at):
-            line += f" rate_limit_reset_at={reset_at}"
-        notify_lines.append(line)
-        alert_identities.append(f"data_error:github_api_upstream:{reason}:{domains}")
-
-    for error in remainder:
-        domain = str(error.get("domain") or "")
-        code = str(error.get("code") or "")
-        error_type = str(error.get("error_type") or "")
-        reason = error.get("reason_code")
-        if (
-            isinstance(reason, str)
-            and _SAFE_TOKEN.fullmatch(reason)
-            and reason != code
-        ):
-            notify_lines.append(
-                f"[{domain}] {code} reason={reason} ({error_type})"
-            )
-            alert_identities.append(
-                f"data_error:{domain}:{code}:{reason}:{error_type}"
-            )
-        else:
-            notify_lines.append(f"[{domain}] {code} ({error_type})")
-            alert_identities.append(f"data_error:{domain}:{code}:{error_type}")
-    return notify_lines, alert_identities
-
-
-def _alert_fingerprint(lines: list[str]) -> str:
-    payload = "\n".join(sorted(str(line) for line in lines))
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def _build_alert_body(lines: list[str], *, locale: str | None = None) -> str:
-    from quant_platform_kit.common.notification_localization import resolve_notification_locale
-
-    zh = resolve_notification_locale(os.environ.get("QSL_NOTIFY_LANG") if locale is None else locale) == "zh"
-    explanations = {
-        "artifact_status_missing": ("同步状态文件缺失", "Synchronization status file is missing"),
-        "artifact_status_read_failed": ("同步状态文件读取失败", "Synchronization status file could not be read"),
-        "artifact_status_invalid": ("同步状态文件格式或内容无效", "Synchronization status file is invalid"),
-        "artifact_status_stale": ("同步状态文件已过期", "Synchronization status file is stale"),
-        "artifact_status_future": ("同步状态文件时间超前", "Synchronization status file is future-dated"),
-        "live_coverage_configuration_missing": ("实时覆盖配置缺失，当前监测证据不可用", "Live coverage configuration is missing; monitoring evidence is unavailable"),
-        "live_drift_snapshot_unavailable": ("当前实时快照不可用，无法计算漂移", "Current live snapshot is unavailable; drift cannot be calculated"),
-        "live_coverage_configuration_invalid": ("实时覆盖配置无效", "Live coverage configuration is invalid"),
-        "live_coverage_stale": ("实时覆盖窗口已过期", "Live coverage window is stale"),
-        "live_coverage_future": ("实时覆盖窗口时间超前", "Live coverage window is future-dated"),
-        "live_archive_source_unavailable": ("实时归档来源不可用", "Live archive source is unavailable"),
-        "live_coverage_incomplete": ("实时覆盖不完整", "Live coverage is incomplete"),
-        "live_drift_baseline_unavailable": ("实时漂移基准不可用", "Live drift baseline is unavailable"),
-        "live_drift_unavailable": ("实时漂移证据不可用", "Live drift evidence is unavailable"),
-        "live_health_score_unavailable": ("实时健康评分不可用", "Live health score is unavailable"),
-        "profile_coverage_incomplete": ("预期策略证据不完整", "Expected strategy evidence is incomplete"),
-        "profile_coverage_unexpected": ("策略证据身份不符合预期", "Strategy evidence contains unexpected identities"),
-    }
-    rendered = []
-    monitors = [line for line in lines if line.startswith("[crypto] monitor_data_unavailable ")
-                and "reason=live_coverage_configuration_missing " in line]
-    drifts = [line for line in lines if line.startswith("[crypto] drift_data_unavailable ")
-              and "reason=live_drift_snapshot_unavailable " in line]
-    live_monitor, live_drift = (monitors[0], drifts[0]) if len(monitors) == len(drifts) == 1 else (None, None)
-    for line in lines:
-        if live_monitor and live_drift and line == live_drift:
-            continue
-        if live_monitor and live_drift and line == live_monitor:
-            detail = ("实时覆盖配置缺失；当前实时快照不可用，无法计算漂移" if zh else
-                      "Live coverage configuration is missing; the current live snapshot is unavailable for drift")
-            rendered.append(f"{detail}{'：' if zh else ': '}{live_monitor}{'；' if zh else '; '}{live_drift}")
-            continue
-        match = re.search(r"\breason=([A-Za-z][A-Za-z0-9_]*)", line)
-        translations = explanations.get(match.group(1)) if match else None
-        if translations:
-            explanation = translations[0 if zh else 1]
-        else:
-            if "issue_record_failed" in line:
-                explanation = "优化记录投递失败" if zh else "Optimization record delivery failed"
-            elif "github_api_" in line:
-                explanation = "GitHub 上游访问异常，相关证据不可用" if zh else "GitHub upstream access failed; evidence is unavailable"
-            else:
-                explanation = "监测数据或证据不可用，请根据代码排查" if zh else "Monitoring data or evidence is unavailable; investigate the code"
-        rendered.append(f"{explanation}{'：' if zh else ': '}{line}")
-    heading = ("🚨 量化监控｜运行告警\n"
-               "• 范围：数据、证据或优化记录投递异常\n"
-               if zh else "🚨 quant-monitor operational\n• scope: data/evidence or optimization-record delivery failure\n")
-    return (heading
-            + "\n".join(f"• {line}" for line in rendered))
-
-
 def _alert_state_path(root: Path) -> Path:
     return root / _ALERT_STATE_RELATIVE_PATH
 
@@ -1074,19 +955,6 @@ def _record_alert(root: Path, fingerprint: str) -> None:
         _write_alert_state(root, payload)
 
 
-def _health_telegram_chat_ids() -> tuple[str, ...]:
-    raw = os.environ.get("GLOBAL_TELEGRAM_CHAT_ID") or ""
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for part in str(raw).replace(";", ",").replace("\n", ",").split(","):
-        chat_id = part.strip()
-        if not chat_id or chat_id in seen:
-            continue
-        seen.add(chat_id)
-        ordered.append(chat_id)
-    return tuple(ordered)
-
-
 def _drop_sent_targets(deliveries: dict[str, Any], event_id: str) -> None:
     targets = deliveries.get(event_id)
     if not isinstance(targets, dict):
@@ -1245,507 +1113,6 @@ def _operational_diagnosis_fingerprint(data_errors: list[dict[str, str]]) -> str
         for error in data_errors
     ]
     return _alert_fingerprint(identities)
-
-
-def _rehearsal_subscription(client, subscription_id, operation):
-    """Use the worker's existing exact-project subscription tools; never subscribe."""
-    from ai_service.scenarios import ContractError
-
-    reply = client.request("POST", "/mcp", {
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": operation, "arguments": {
-            "project": _OPERATIONAL_DIAGNOSIS_SOURCE_REPOSITORY,
-            "subscription_id": subscription_id,
-        }},
-    })
-    if "error" in reply or reply.get("result", {}).get("isError"):
-        raise ContractError("subscription operation rejected")
-    record = reply["result"]["structuredContent"]
-    if record.get("id") != subscription_id:
-        raise ContractError("subscription identity mismatch")
-    return record
-
-
-def _rehearsal_creation(value):
-    """Project only non-sensitive evidence fields; never serialize raw context."""
-    from ai_service.scenarios import ContractError
-
-    request, response = value["request"], value["response"]
-    if set(request["arguments"]) != {"project"}:
-        raise ContractError("subscription arguments must select exactly one project")
-    safe = {
-        **{key: value[key] for key in ("kind", "worker", "provider", "created_at", "expires_at")},
-        "request": {"name": request["name"], "arguments": {"project": request["arguments"]["project"]},
-                    "ttlMs": request.get("ttlMs"),
-                    "delivery": {key: request["delivery"][key] for key in ("mode", "url")}},
-        "response": {key: response[key] for key in ("id", "refreshBefore")},
-    }
-    leaves = [safe[key] for key in ("kind", "worker", "provider", "created_at", "expires_at")]
-    leaves += [safe["request"]["name"], safe["request"]["arguments"]["project"]]
-    leaves += list(safe["request"]["delivery"].values()) + list(safe["response"].values())
-    if any(not isinstance(value, str) for value in leaves) or type(safe["request"]["ttlMs"]) is not int:
-        raise ContractError("creation evidence fields must be scalar protocol values")
-    return safe
-
-
-class _RehearsalPaths:
-    __slots__ = ("intent", "binding", "submitted", "claimed", "cancel", "verified")
-
-    def __init__(
-        self,
-        *,
-        intent: Path,
-        binding: Path,
-        submitted: Path,
-        claimed: Path,
-        cancel: Path,
-        verified: Path,
-    ) -> None:
-        self.intent = intent
-        self.binding = binding
-        self.submitted = submitted
-        self.claimed = claimed
-        self.cancel = cancel
-        self.verified = verified
-
-    @classmethod
-    def from_receipt(cls, path: Path) -> _RehearsalPaths:
-        raw = str(path)
-        return cls(
-            intent=path,
-            binding=Path(raw + ".binding"),
-            submitted=Path(raw + ".submitted"),
-            claimed=Path(raw + ".claimed"),
-            cancel=Path(raw + ".cancel"),
-            verified=Path(raw + ".verified"),
-        )
-
-
-class _RehearsalState:
-    __slots__ = ("subscription_id", "result", "keep_subscription", "expires", "creation", "verified")
-
-    def __init__(
-        self,
-        *,
-        subscription_id: str,
-        result: dict[str, Any],
-        keep_subscription: bool = False,
-        expires: datetime | None = None,
-        creation: Mapping[str, Any] | None = None,
-        verified: dict[str, Any] | None = None,
-    ) -> None:
-        self.subscription_id = subscription_id
-        self.result = result
-        self.keep_subscription = keep_subscription
-        self.expires = expires
-        self.creation = creation
-        self.verified = verified
-
-
-def _read_bound_receipt(receipt: Path, binding: Mapping[str, Any], contract_error: type[Exception]) -> dict[str, Any]:
-    if receipt.is_symlink():
-        raise contract_error("receipt must not be a symbolic link")
-    value = json.loads(receipt.read_text())
-    if any(value.get(key) != expected for key, expected in binding.items()):
-        raise contract_error("receipt binds a different operation")
-    return value
-
-
-def _check_rehearsal_subscription(state: Mapping[str, Any], creation: Mapping[str, Any], contract_error: type[Exception]) -> None:
-    if (state.get("created_at") != creation["created_at"]
-            or state.get("expires_at") != creation["expires_at"]):
-        raise contract_error("subscription readback is not this creation")
-
-
-def _check_rehearsal_record(
-    record: Mapping[str, Any],
-    task_id: str,
-    task: Any,
-    binding: Mapping[str, Any],
-    claimed_path: Path,
-    *,
-    expected_worker: str,
-    expected_attempt: str,
-    write_private: Callable[..., Any],
-    digest: Callable[[Any], str],
-    contract_error: type[Exception],
-) -> Mapping[str, Any]:
-    if (record.get("id") != task_id or record.get("owner") != task.spec["project"]
-            or record.get("provider") != "dot" or type(record.get("revision")) is not int
-            or record["revision"] != 1
-            or not {"worker", "attempt"} <= record.keys()
-            or digest(record.get("request")) != digest(task.request)):
-        raise contract_error("task readback mismatch")
-    seen = _read_bound_receipt(claimed_path, binding, contract_error) if claimed_path.exists() else None
-    identity = {
-        "task_id": task_id, "worker": record.get("worker"),
-        "attempt": record.get("attempt"), "revision": record["revision"],
-    }
-    if seen is not None and any(seen.get(key) != value for key, value in identity.items()):
-        raise contract_error("observed claim identity regressed")
-    if (record.get("attempt"), record.get("worker")) == (None, None):
-        if record["status"] not in {
-            "queued", "submitting", "running", "outcome_unknown",
-            "cancel_requested", "cancelled", "failed",
-        }:
-            raise contract_error("terminal output requires an actual claim")
-    elif (record.get("attempt"), record.get("worker")) != (expected_attempt, expected_worker):
-        raise contract_error("incomplete or wrong claim identity")
-    elif seen is None:
-        # Persist observed identity before accepting any later cancellation.
-        write_private(claimed_path, {"status": "observed", **binding, **identity})
-    return record
-
-
-def _prepare_rehearsal_context(
-    *,
-    instance: Any,
-    occurrence: Any,
-    submitted_at: Any,
-    receipt_path: Any,
-    subscription_id: str,
-    expected_worker: str,
-    expected_attempt: str,
-    subscription_creation: Any,
-    load_instance: Callable[[Any], dict[str, Any]],
-    prepare: Callable[..., Any],
-    digest: Callable[[Any], str],
-    contract_error: type[Exception],
-) -> tuple[Any, dict[str, Any], dict[str, Any], datetime, datetime, _RehearsalPaths]:
-    loaded = load_instance(instance)
-    if (loaded["project"] != _OPERATIONAL_DIAGNOSIS_SOURCE_REPOSITORY
-            or loaded["template"] != "protocol_probe"
-            or loaded["inputs"]["data_classification"] != "synthetic"
-            or loaded["inputs"]["fields"].get("ttl_seconds") != 600
-            or len(loaded["stages"]) != 1
-            or loaded["stages"][0]["limits"]["timeout_seconds"] != 600):
-        raise contract_error("Q04 requires its fixed project, synthetic probe and 600s limits")
-    task = prepare(
-        loaded,
-        {"schema_version": "synthetic.protocol-input.v1", "series": [100, 102, 99, 105], "no_order": True},
-        occurrence=occurrence,
-        submitted_at=submitted_at,
-    )
-    # This is evidence from the in-process subscription creation boundary,
-    # not authentication of a native subscription or proof of live acceptance.
-    creation = _rehearsal_creation(subscription_creation)
-    request, response = creation["request"], creation["response"]
-    if (creation["kind"] != "offline.fixture" or creation["worker"] != expected_worker
-            or creation["provider"] != "dot" or request["name"] != "task.requested"
-            or request["arguments"] != {"project": task.spec["project"]}
-            or type(request.get("ttlMs")) is not int or request["ttlMs"] != 600000
-            or request["delivery"]["mode"] != "webhook"
-            or response["id"] != subscription_id
-            or subscription_id != "sub_" + digest([
-                expected_worker, request["delivery"]["url"], "task.requested", request["arguments"]])
-            or response["refreshBefore"] != creation["expires_at"]):
-        raise contract_error("Q04 subscription creation evidence mismatch")
-    expires = datetime.fromisoformat(creation["expires_at"].replace("Z", "+00:00"))
-    created = datetime.fromisoformat(creation["created_at"].replace("Z", "+00:00"))
-    if not 0 < (expires - created).total_seconds() <= 600:
-        raise contract_error("Q04 subscription creation lifetime mismatch")
-    binding = {
-        "operation_key": task.spec["operation_key"],
-        "request_sha256": digest(task.request),
-        "project": task.spec["project"],
-        "provider": "dot",
-        "subscription_id": subscription_id,
-        "expected_worker": expected_worker,
-        "expected_attempt": expected_attempt,
-        "subscription_creation": creation,
-        "subscription_creation_sha256": digest(creation),
-    }
-    deadline = datetime.fromisoformat(task.spec["deadline"].replace("Z", "+00:00"))
-    return task, creation, binding, deadline, expires, _RehearsalPaths.from_receipt(Path(receipt_path))
-
-
-def _resolve_rehearsal_binding(
-    paths: _RehearsalPaths,
-    binding: Mapping[str, Any],
-    state: _RehearsalState,
-    *,
-    write_private: Callable[..., Any],
-    digest: Callable[[Any], str],
-    contract_error: type[Exception],
-) -> bool:
-    # The immutable companion is complete/fsynced before any intent or submit.
-    # Its existence never authorizes another submit, even if intent is lost.
-    state.result = {"status": "deferred", "reason": "submit_outcome_unknown", "binding_unknown": True}
-    state.keep_subscription = True
-    fresh_binding = False
-    try:
-        if not paths.binding.exists() and (paths.intent.exists() or paths.submitted.exists()):
-            raise contract_error("existing receipt has no immutable original binding")
-        write_private(paths.binding, {"binding": binding, "binding_sha256": digest(binding)})
-        fresh_binding = True
-    except FileExistsError:
-        pass
-    if paths.binding.is_symlink():
-        raise contract_error("binding receipt must not be a symbolic link")
-    envelope = json.loads(paths.binding.read_text())
-    original = {key: envelope["binding"][key] for key in binding}
-    original["subscription_creation"] = _rehearsal_creation(original["subscription_creation"])
-    if (any(not isinstance(value, str) for key, value in original.items() if key != "subscription_creation")
-            or digest(original) != envelope["binding_sha256"]
-            or original["project"] != _OPERATIONAL_DIAGNOSIS_SOURCE_REPOSITORY
-            or original["provider"] != "dot"):
-        raise contract_error("immutable binding receipt is incomplete or inconsistent")
-    state.result = {"status": "deferred", "reason": "submit_outcome_unknown", **original}
-    # Cleanup must keep using the persisted original scope after mismatched input.
-    state.subscription_id = original["subscription_id"]
-    state.creation = original["subscription_creation"]
-    state.expires = datetime.fromisoformat(state.creation["expires_at"].replace("Z", "+00:00"))
-    if original != binding:
-        raise contract_error("current inputs do not match the immutable original binding")
-    fresh = False
-    if fresh_binding:
-        try:
-            write_private(paths.intent, {"status": "intent", **binding})
-            fresh = True
-        except FileExistsError:
-            _read_bound_receipt(paths.intent, binding, contract_error)
-    else:
-        _read_bound_receipt(paths.intent, binding, contract_error)
-    if fresh:
-        state.keep_subscription = False  # Complete fresh intent; no submit attempted.
-    return fresh
-
-
-def _submit_rehearsal_task(
-    client: Any,
-    task: Any,
-    binding: Mapping[str, Any],
-    paths: _RehearsalPaths,
-    state: _RehearsalState,
-    sub_state: Mapping[str, Any],
-    *,
-    deadline: datetime,
-    cancel: bool,
-    end: bool,
-    expected_worker: str,
-    expected_attempt: str,
-    write_private: Callable[..., Any],
-    digest: Callable[[Any], str],
-    submit: Callable[..., Any],
-    contract_error: type[Exception],
-) -> None:
-    if cancel or end or datetime.now(timezone.utc) >= deadline:
-        raise contract_error("Q04 submission cancelled or expired")
-    if sub_state["status"] != "active" or state.expires is None or datetime.now(timezone.utc) >= state.expires:
-        raise contract_error("Q04 requires its still-active subscription")
-    state.result = {"status": "deferred", "reason": "submit_outcome_unknown", **binding}
-    state.keep_subscription = True
-    record = submit(client, task)
-    task_id = record.get("id")
-    if not _is_nonempty_str(task_id):
-        raise contract_error("task identity required")
-    _check_rehearsal_record(
-        record, task_id, task, binding, paths.claimed,
-        expected_worker=expected_worker, expected_attempt=expected_attempt,
-        write_private=write_private, digest=digest, contract_error=contract_error,
-    )
-    write_private(paths.submitted, {"status": record["status"], "task_id": task_id, **binding})
-
-
-def _reconcile_submitted_rehearsal(
-    client: Any,
-    task: Any,
-    binding: Mapping[str, Any],
-    paths: _RehearsalPaths,
-    state: _RehearsalState,
-    *,
-    deadline: datetime,
-    cancel: bool,
-    end: bool,
-    expected_worker: str,
-    expected_attempt: str,
-    write_private: Callable[..., Any],
-    digest: Callable[[Any], str],
-    verify: Callable[..., dict[str, Any]],
-    contract_error: type[Exception],
-) -> None:
-    # Do not replace submit uncertainty until this whole sidecar is usable.
-    task_id = _read_bound_receipt(paths.submitted, binding, contract_error)["task_id"]
-    if not _is_nonempty_str(task_id):
-        raise contract_error("task identity required")
-    if state.expires is None:
-        raise contract_error("subscription expiry required")
-    cancelling = (cancel or end or paths.cancel.exists()
-                  or datetime.now(timezone.utc) >= min(deadline, state.expires))
-    state.result = {
-        "status": "deferred" if cancelling else "unavailable",
-        "reason": "cancellation_unconfirmed" if cancelling else "synthetic_readback_rejected",
-        "task_id": task_id,
-        **binding,
-    }
-    record = _check_rehearsal_record(
-        client.get(task_id), task_id, task, binding, paths.claimed,
-        expected_worker=expected_worker, expected_attempt=expected_attempt,
-        write_private=write_private, digest=digest, contract_error=contract_error,
-    )
-    state.result.update({key: record[key] for key in ("worker", "attempt", "revision")})
-    terminal = {"completed", "failed", "invalid_output", "cancelled"}
-    state.keep_subscription = record["status"] not in terminal
-    if cancelling:
-        if state.keep_subscription:
-            try:
-                write_private(paths.cancel, {"status": "intent", "task_id": task_id, **binding})
-            except FileExistsError:
-                if _read_bound_receipt(paths.cancel, binding, contract_error)["task_id"] != task_id:
-                    raise contract_error("cancel identity mismatch")
-            else:
-                _check_rehearsal_record(
-                    client.cancel(task_id), task_id, task, binding, paths.claimed,
-                    expected_worker=expected_worker, expected_attempt=expected_attempt,
-                    write_private=write_private, digest=digest, contract_error=contract_error,
-                )
-            record = _check_rehearsal_record(
-                client.get(task_id), task_id, task, binding, paths.claimed,
-                expected_worker=expected_worker, expected_attempt=expected_attempt,
-                write_private=write_private, digest=digest, contract_error=contract_error,
-            )
-            state.result.update({key: record[key] for key in ("worker", "attempt", "revision")})
-            state.keep_subscription = record["status"] not in terminal
-        if record["status"] == "cancelled":
-            state.result["status"], state.result["reason"] = "cancelled", "cancellation_confirmed"
-    elif state.keep_subscription:
-        state.result.update(
-            status="deferred",
-            reason=("ai_outcome_unknown" if record["status"] == "outcome_unknown" else "ai_task_pending"),
-        )
-    else:
-        state.verified = {
-            **binding,
-            **verify(task, record, task_id=task_id, provider="dot"),
-            "worker": record["worker"],
-        }
-
-
-def _cleanup_rehearsal_subscription(
-    event_client: Any,
-    state: _RehearsalState,
-    *,
-    end: bool,
-    contract_error: type[Exception],
-) -> None:
-    try:
-        sub_state = _rehearsal_subscription(event_client, state.subscription_id, "get_event_subscription")
-        retain = (state.keep_subscription and not end and state.expires is not None
-                  and datetime.now(timezone.utc) < state.expires)
-        if retain and sub_state["status"] == "active":
-            if state.creation is None:
-                raise contract_error("subscription creation evidence missing")
-            _check_rehearsal_subscription(sub_state, state.creation, contract_error)
-            state.result["cleanup"] = "retained"
-            return
-        if sub_state["status"] != "gone":
-            _rehearsal_subscription(event_client, state.subscription_id, "delete_event_subscription")
-        sub_state = _rehearsal_subscription(event_client, state.subscription_id, "get_event_subscription")
-        if sub_state["status"] != "gone":
-            raise contract_error("subscription cleanup is unconfirmed")
-        state.result["cleanup"] = "gone"
-        if retain:
-            state.result["subscription_status"] = "gone"
-    except Exception:
-        state.verified = None
-        state.result.update(cleanup="unknown", cleanup_reason="subscription_cleanup_unconfirmed")
-        if state.result.get("reason") != "submit_outcome_unknown":
-            state.result.update(status="unavailable", reason="subscription_cleanup_unconfirmed")
-
-
-def _finalize_rehearsal_result(
-    paths: _RehearsalPaths | None,
-    state: _RehearsalState,
-    binding: Mapping[str, Any] | None,
-    *,
-    write_private: Callable[..., Any],
-    contract_error: type[Exception],
-) -> dict[str, Any]:
-    if state.verified is None or paths is None or binding is None:
-        return state.result
-    state.verified["cleanup"] = "gone"
-    try:
-        try:
-            write_private(paths.verified, state.verified)
-        except FileExistsError:
-            if _read_bound_receipt(paths.verified, binding, contract_error) != state.verified:
-                raise contract_error("verified receipt mismatch")
-        return state.verified
-    except Exception:
-        return {**state.result, "status": "unavailable", "reason": "verified_receipt_unavailable"}
-
-
-def run_historical_diagnosis_rehearsal(
-    *, instance=None, occurrence=None, submitted_at=None, receipt_path=None,
-    client=None, event_client=None, subscription_id=None, cancel=False,
-    expected_worker=None, expected_attempt=None, subscription_creation=None, end=False,
-) -> dict[str, Any]:
-    """Q04's fixed synthetic caller; clients and offline creation evidence are explicit.
-
-    Pending work retains the same subscription across caller invocations. Dot
-    claims/reports by callback; the caller never polls workers or subscribes.
-    Explicit end or subscription expiry closes without claiming cancellation.
-    """
-    if any(value is None for value in (
-        instance, occurrence, submitted_at, receipt_path, client, event_client,
-        subscription_creation,
-    )) or any(not _is_nonempty_str(value) for value in (
-        subscription_id, expected_worker, expected_attempt,
-    )):
-        return {"status": "deferred", "reason": "explicit_synthetic_context_required"}
-
-    from ai_service.scenarios import ContractError, load_instance
-    from ai_service.scenarios.pilot import digest, prepare, submit, verify
-    from ai_service.scenarios.pilot_cli import write_private
-
-    state = _RehearsalState(
-        subscription_id=subscription_id,
-        result={"status": "unavailable", "reason": "synthetic_operation_rejected"},
-    )
-    paths: _RehearsalPaths | None = None
-    binding: dict[str, Any] | None = None
-    try:
-        task, creation, binding, deadline, expires, paths = _prepare_rehearsal_context(
-            instance=instance, occurrence=occurrence, submitted_at=submitted_at,
-            receipt_path=receipt_path, subscription_id=subscription_id,
-            expected_worker=expected_worker, expected_attempt=expected_attempt,
-            subscription_creation=subscription_creation, load_instance=load_instance,
-            prepare=prepare, digest=digest, contract_error=ContractError,
-        )
-        state.creation = creation
-        state.expires = expires
-        fresh = _resolve_rehearsal_binding(
-            paths, binding, state, write_private=write_private, digest=digest,
-            contract_error=ContractError,
-        )
-        sub_state = _rehearsal_subscription(event_client, state.subscription_id, "get_event_subscription")
-        if state.creation is None:
-            raise ContractError("subscription creation evidence missing")
-        _check_rehearsal_subscription(sub_state, state.creation, ContractError)
-        if fresh:
-            _submit_rehearsal_task(
-                client, task, binding, paths, state, sub_state,
-                deadline=deadline, cancel=cancel, end=end,
-                expected_worker=expected_worker, expected_attempt=expected_attempt,
-                write_private=write_private, digest=digest, submit=submit,
-                contract_error=ContractError,
-            )
-        if paths.submitted.exists():
-            _reconcile_submitted_rehearsal(
-                client, task, binding, paths, state,
-                deadline=deadline, cancel=cancel, end=end,
-                expected_worker=expected_worker, expected_attempt=expected_attempt,
-                write_private=write_private, digest=digest, verify=verify,
-                contract_error=ContractError,
-            )
-    except Exception:
-        # Preserve uncertainty and its original binding; never echo transport errors.
-        pass
-    finally:
-        _cleanup_rehearsal_subscription(event_client, state, end=end, contract_error=ContractError)
-    return _finalize_rehearsal_result(
-        paths, state, binding, write_private=write_private, contract_error=ContractError,
-    )
 
 
 def _diagnosis_binding():
