@@ -47,6 +47,8 @@ def test_preflight_and_unknown_write_never_retry():
 
 def test_seed_is_explicit_and_excludes_regular_input_job():
     workflow = (Path(__file__).resolve().parents[3] / '.github/workflows/quant-monitor-inputs.yml').read_text()
+    for archived in ('CnEquityStrategies', 'CryptoStrategies'):
+        assert archived not in workflow
     assert 'seed_reader_config:' in workflow
     assert '!inputs.seed_reader_config' in workflow
     seed_job = workflow.split('  seed-reader-config:\n', 1)[1]

@@ -30,7 +30,6 @@ REPOSITORIES = (
     "QuantAIService",
     "UsEquitySnapshotPipelines",
     "HkEquitySnapshotPipelines",
-    "CryptoLivePoolPipelines",
     "ResearchSignalContextPipelines",
     "BinancePlatform",
     "InteractiveBrokersPlatform",
