@@ -51,6 +51,7 @@ class OrgHealthGithubTokenTest(unittest.TestCase):
 
         request = captured["request"]
         self.assertEqual(request.full_url, "https://api.github.com/app/installations/120834787/access_tokens")
+        self.assertNotIn("CryptoLivePoolPipelines", issuer.REPOSITORIES)
         self.assertEqual(json.loads(request.data), {
             "repositories": list(issuer.REPOSITORIES),
             "permissions": {"actions": "read", "metadata": "read"},
