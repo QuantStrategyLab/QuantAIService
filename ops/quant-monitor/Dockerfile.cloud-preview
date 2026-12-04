@@ -32,7 +32,8 @@ RUN python -m pip --isolated install --no-index --no-deps --no-build-isolation /
     && python -m pip check && rm -rf /build /app/projects/QuantPlatformKit
 
 COPY ops/quant-monitor/quant_monitor_domain /app/monitor/quant_monitor_domain
-COPY ops/quant-monitor/scripts/health_cycle.py ops/quant-monitor/scripts/build_dashboard_snapshot.py \
+COPY ops/quant-monitor/scripts/health_cycle.py ops/quant-monitor/scripts/_health_cycle_alerts.py \
+     ops/quant-monitor/scripts/_health_cycle_rehearsal.py ops/quant-monitor/scripts/build_dashboard_snapshot.py \
      ops/quant-monitor/scripts/monitor_cloud_state.py ops/quant-monitor/scripts/monitor_azure_state.py \
      ops/quant-monitor/scripts/monitor_diagnosis_state.py \
      ops/quant-monitor/scripts/cloud_run_health_job.py /app/monitor/scripts/
