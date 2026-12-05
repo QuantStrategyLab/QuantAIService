@@ -88,7 +88,7 @@ jobs:
           app-id: ${{ vars.QUANT_MONITOR_READER_APP_ID }}
           private-key: ${{ secrets.QUANT_MONITOR_READER_APP_PRIVATE_KEY }}
           owner: QuantStrategyLab
-          repositories: CnEquityStrategies,HkEquityStrategies,UsEquityStrategies,CryptoStrategies,BinancePlatform
+          repositories: HkEquityStrategies,UsEquityStrategies,BinancePlatform
           permission-actions: read
       - name: Refresh or verify saved input data
         env:
@@ -115,7 +115,7 @@ jobs:
           app-id: ${{ vars.QUANT_MONITOR_ISSUES_APP_ID }}
           private-key: ${{ secrets.QUANT_MONITOR_ISSUES_APP_PRIVATE_KEY }}
           owner: QuantStrategyLab
-          repositories: CnEquityStrategies,HkEquityStrategies,UsEquityStrategies,CryptoStrategies
+          repositories: HkEquityStrategies,UsEquityStrategies
           permission-issues: write
       - name: Consume fresh issue-only monitoring findings
         if: env.VERIFY_STATE_ONLY != 'true' && env.VERIFY_BINANCE_REPORT_ARCHIVE_ONLY != 'true' && vars.QUANT_MONITOR_ISSUE_DELIVERY_ENABLED == 'true'
