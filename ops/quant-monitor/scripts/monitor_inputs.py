@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from monitor_cloud_state import DATA_PROJECTS, StateUnavailable, restore, validate_manifest
 
 
-_READER_REPOSITORIES = ('HkEquityStrategies', 'UsEquityStrategies', 'BinancePlatform')
+_READER_REPOSITORIES = ('HkEquityStrategies', 'UsEquityStrategies')
 
 
 class _NoRedirect(HTTPRedirectHandler):
