@@ -1,0 +1,35 @@
+name: Cloudflare Task Service Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and run wrangler --dry-run only (do not deploy to production)
+        type: boolean
+        default: true
+        required: true
+
+permissions: {}
+
+jobs:
+  deploy:
+    uses: CodeGovernanceLab/CloudDeployKit/.github/workflows/cloudflare-worker-deploy.yml@5a41207304d8f3bae9e6c47741efc2ca2d8913de
+    permissions:
+      contents: read
+    with:
+      dry_run: ${{ inputs.dry_run }}
+      runtime: node-worker
+      environment: web-production
+      concurrency_group: quant-ai-task-service-cloudflare-deploy
+      working_directory: cloudflare/task-service
+      submodules: "true"
+      config_file: wrangler.local.jsonc
+      materialize_config: true
+      test_command: npm test
+      build_command: npm run build
+      config_url_var: PUBLIC_ORIGIN
+      probes_json: '[{"path":"/v1/tasks","status":401}]'
+    secrets:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_WRANGLER_CONFIG: ${{ secrets.CLOUDFLARE_WRANGLER_CONFIG }}

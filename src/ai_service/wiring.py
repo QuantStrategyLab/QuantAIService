@@ -13,9 +13,10 @@ from .auth import JWTAuthorizer, Principal, grant_projects, project_belongs_to, 
 from .events import DotEventProvider, EventSubscriptions
 from .gemini import GeminiProvider
 from .github_apps import GitHubApps, GitHubComments, validate_apps
-from .inference import AnthropicAPIProvider, ChatGPTPlanProvider, OpenAIAPIProvider, select_api_model
+from .inference import (AnthropicAPIProvider, ChatGPTPlanProvider, DEFAULT_OPENCODE_GO_BASE_URL,
+                        OpenAIAPIProvider, OpenCodeGoAPIProvider, select_api_model)
 from .mcp_logging import log_level
-from .providers import ClaudeRoutineProvider, GrokWebhookProvider, MuseWebhookProvider
+from .providers import ClaudeRoutineProvider, GitHubDispatchProvider, GrokWebhookProvider, MuseWebhookProvider
 from .routing import configured_provider_mode, provider_readiness, validate_routing_config
 from .runtime import Policy
 from .worker_tools import tools_schema_sha256, worker_tools
@@ -25,6 +26,7 @@ _API_PROVIDERS = {
     'gemini_api': (GeminiProvider, 1024, 60),
     'openai_api': (OpenAIAPIProvider, 4096, 90),
     'anthropic_api': (AnthropicAPIProvider, 4096, 90),
+    'opencode_go': (OpenCodeGoAPIProvider, 4096, 90),
 }
 
 _PULL_PROVIDER_TYPES = frozenset({'claudeduet', 'gemini_spark'})
@@ -102,13 +104,17 @@ def validate_configuration(config):
         kind = item['type']
         if kind == 'dot_events':
             dot_count += 1
-        elif kind in {'grok_webhook', 'claude_routine'}:
+        elif kind in {'grok_webhook', 'claude_routine', 'github_dispatch'}:
             if item.get('enabled') is not True:
                 continue
             item['key_env']
             # A synthetic key validates static constructor arguments only.
-            provider_class = ClaudeRoutineProvider if kind == 'claude_routine' else GrokWebhookProvider
-            provider_class(item['url'], 'configuration-check', config['resource'])
+            if kind == 'github_dispatch':
+                GitHubDispatchProvider(item['url'], 'configuration-check', config['resource'],
+                                       ref=item.get('ref', 'main'))
+            else:
+                provider_class = ClaudeRoutineProvider if kind == 'claude_routine' else GrokWebhookProvider
+                provider_class(item['url'], 'configuration-check', config['resource'])
         elif kind in _PULL_PROVIDER_TYPES:
             # Pull-poll agents add the Worker as an MCP connector; Python rejects enablement.
             _validate_pull_provider(item)
@@ -130,11 +136,12 @@ def validate_configuration(config):
                 continue
             item['key_env']
             provider_cls, default_max, default_timeout = _API_PROVIDERS[kind]
+            extra = {'base_url': item.get('base_url', DEFAULT_OPENCODE_GO_BASE_URL)} if kind == 'opencode_go' else {}
             provider_cls(lambda: None, model=item['model'],
                 api_usage_authorized=item.get('api_usage_authorized', False),
                 max_output_tokens=item.get('max_output_tokens', default_max),
                 timeout_seconds=item.get('timeout_seconds', default_timeout),
-                tier_models=item.get('tier_models'))
+                tier_models=item.get('tier_models'), **extra)
         else:
             raise ValueError('unsupported native provider')
     if dot_count > 1:
@@ -257,12 +264,16 @@ def build_application(config, *, github_key_loader=None, github_transport=None):
     )
     events = None
     for name, item in config['providers'].items():
-        if item['type'] in {'grok_webhook', 'claude_routine'}:
+        if item['type'] in {'grok_webhook', 'claude_routine', 'github_dispatch'}:
             if item.get('enabled') is not True:
                 continue
             key = srv.os.environ.get(item['key_env'])
-            provider_class = ClaudeRoutineProvider if item['type'] == 'claude_routine' else GrokWebhookProvider
-            providers[name] = provider_class(item['url'], key, config['resource'])
+            if item['type'] == 'github_dispatch':
+                providers[name] = GitHubDispatchProvider(item['url'], key, config['resource'],
+                                                         ref=item.get('ref', 'main'))
+            else:
+                provider_class = ClaudeRoutineProvider if item['type'] == 'claude_routine' else GrokWebhookProvider
+                providers[name] = provider_class(item['url'], key, config['resource'])
         elif item['type'] in _PULL_PROVIDER_TYPES:
             # validate_configuration rejects enablement before reading credentials.
             continue
@@ -306,11 +317,12 @@ def build_application(config, *, github_key_loader=None, github_transport=None):
                 continue
             environment_name = item['key_env']
             provider_cls, default_max, default_timeout = _API_PROVIDERS[item['type']]
+            extra = {'base_url': item.get('base_url', DEFAULT_OPENCODE_GO_BASE_URL)} if item['type'] == 'opencode_go' else {}
             providers[name] = provider_cls(lambda name=environment_name: srv.os.environ.get(name),
                 model=item['model'], api_usage_authorized=item.get('api_usage_authorized', False),
                 max_output_tokens=item.get('max_output_tokens', default_max),
                 timeout_seconds=item.get('timeout_seconds', default_timeout),
-                tier_models=item.get('tier_models'))
+                tier_models=item.get('tier_models'), **extra)
         else:
             raise ValueError('unsupported native provider')
     if config.get('github_apps') is not None:
