@@ -926,6 +926,40 @@ class LifecycleArtifactSyncTests(unittest.TestCase):
         for domain in statuses:
             self.assertEqual(statuses[domain]["shared_root_cause"], "github_api_rate_limit")
 
+    def test_main_marks_paused_domains_not_configured_without_syncing(self) -> None:
+        synced_domains: list[str] = []
+
+        def fake_sync(config, **_kwargs):
+            synced_domains.append(config["domain"])
+            return {
+                "status": "ready",
+                "artifact_id": 10,
+                "run_id": 20,
+                "head_sha": "a" * 40,
+                "created_at": "2026-12-02T00:00:00+00:00",
+                "age_seconds": 60,
+                "profiles": [f"{config['domain']}_profile"],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.dict(os.environ, {"QUANT_MONITOR_ROOT": str(root)}, clear=True),
+                patch.object(SYNC, "_sync_domain", side_effect=fake_sync),
+                patch("builtins.print"),
+            ):
+                self.assertEqual(SYNC.main([]), 0)
+            payload = json.loads((root / "data/lifecycle-artifacts/status.json").read_text())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(synced_domains, ["hk_equity", "us_equity"])
+            for paused in ("cn_equity", "crypto"):
+                self.assertEqual(
+                    payload["domains"][paused],
+                    {"status": "not_configured", "profiles": []},
+                )
+            for active in ("hk_equity", "us_equity"):
+                self.assertEqual(payload["domains"][active]["status"], "ready")
+
 
 if __name__ == "__main__":
     unittest.main()

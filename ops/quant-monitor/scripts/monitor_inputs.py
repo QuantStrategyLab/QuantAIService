@@ -20,8 +20,7 @@ from urllib.parse import urlsplit
 from monitor_cloud_state import DATA_PROJECTS, StateUnavailable, restore, validate_manifest
 
 
-_READER_REPOSITORIES = ('CnEquityStrategies', 'HkEquityStrategies', 'UsEquityStrategies',
-                        'CryptoStrategies', 'BinancePlatform')
+_READER_REPOSITORIES = ('HkEquityStrategies', 'UsEquityStrategies', 'BinancePlatform')
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -348,9 +347,15 @@ def _source_readiness_summary(root):
             and archive.get('stream_id') == stream):
         archive = {}
     counts = {'ready': 0, 'error': 0, 'unknown': 0}
-    for value in [*(domains.get(domain) for domain in DOMAIN_CONFIGS), archive]:
+    for domain in DOMAIN_CONFIGS:
+        value = domains.get(domain)
+        if (isinstance(value, dict) and value.get('status') == 'not_configured'
+                and value.get('profiles') in (None, [])):
+            continue
         status = value.get('status') if isinstance(value, dict) else None
         counts[status if status in ('ready', 'error') else 'unknown'] += 1
+    archive_status = archive.get('status') if isinstance(archive, dict) else None
+    counts[archive_status if archive_status in ('ready', 'error') else 'unknown'] += 1
     readiness = ('unavailable' if counts['error'] else
                  'unknown' if counts['unknown'] else 'ready')
     return {'source_readiness': readiness, 'source_counts': counts}

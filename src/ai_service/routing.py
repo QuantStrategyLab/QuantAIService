@@ -18,12 +18,20 @@ from .contracts import compact_json
 
 SCHEMA_VERSION = 'task.routing.v1'
 Tiers = frozenset({'simple', 'standard', 'complex'})
-Modes = frozenset({'api', 'agent', 'auto'})
-ConcreteModes = frozenset({'api', 'agent'})
+Modes = frozenset({'api', 'agent', 'sync', 'async', 'auto'})
+ConcreteModes = frozenset({'api', 'agent', 'sync', 'async'})
 DEFAULT_MODE_BY_TIER = {'simple': 'api', 'standard': 'api', 'complex': 'agent'}
-_API_PROVIDER_TYPES = frozenset({'gemini_api', 'openai_api', 'anthropic_api', 'chatgpt_plan_oauth'})
+
+
+def normalize_mode(mode: Any) -> Any:
+    if mode == 'sync':
+        return 'api'
+    if mode == 'async':
+        return 'agent'
+    return mode
+_API_PROVIDER_TYPES = frozenset({'gemini_api', 'openai_api', 'anthropic_api', 'chatgpt_plan_oauth', 'opencode_go'})
 _AGENT_PROVIDER_TYPES = frozenset({'muse', 'dot_events', 'grok_webhook', 'claude_routine',
-                                   'claudeduet', 'gemini_spark'})
+                                   'claudeduet', 'gemini_spark', 'github_dispatch'})
 Efforts = frozenset({'low', 'medium', 'high'})
 ProviderName = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 RegistryId = re.compile(r'^[A-Za-z][A-Za-z0-9_-]{0,63}$')
@@ -53,9 +61,9 @@ def resolve_scenario_mode(scenario: dict[str, Any], tier: str) -> str:
     """Resolve concrete execution mode ('api' or 'agent') for a scenario and tier."""
     mode = scenario['mode']
     if mode != 'auto':
-        return mode
+        return normalize_mode(mode)
     by_tier = scenario.get('mode_by_tier') or {}
-    return by_tier.get(tier, DEFAULT_MODE_BY_TIER[tier])
+    return normalize_mode(by_tier.get(tier, DEFAULT_MODE_BY_TIER[tier]))
 
 
 class RoutingError(ValueError):
@@ -271,9 +279,10 @@ def _validate_provider_modes(scenarios: dict[str, Any], provider_modes: dict[str
     for scenario in scenarios.values():
         providers = scenario['providers']
         if scenario['mode'] != 'auto':
+            expected_mode = normalize_mode(scenario['mode'])
             for provider in providers:
                 pm = provider_modes.get(provider)
-                if pm is not None and pm != scenario['mode']:
+                if pm is not None and pm != expected_mode:
                     raise RoutingError('scenario provider mode does not match scenario mode')
         elif all(provider_modes.get(provider) is not None for provider in providers):
             for tier_name in Tiers:
@@ -424,7 +433,7 @@ def decide_route(routing: dict, request: dict, *, project: str,
     tier = resolve_complexity(request, scenario_id, routing)
     effective_mode = resolve_scenario_mode(configured, tier)
     req_mode = request.get('mode')
-    if req_mode not in (None, 'auto') and req_mode != effective_mode:
+    if req_mode not in (None, 'auto') and normalize_mode(req_mode) != effective_mode:
         raise RoutingError('request mode does not match scenario mode')
     category = configured.get('category')
     skips: list[str] = []
@@ -518,7 +527,7 @@ def provider_readiness(name: str, *, env: dict[str, str] | None,
                 return False, 'missing_credential'
             return True, 'ready'
         return (True, 'ready') if has_muse_subscription else (False, 'no_subscription')
-    if kind in {'grok_webhook', 'claude_routine'}:
+    if kind in {'grok_webhook', 'claude_routine', 'github_dispatch'}:
         if item.get('enabled') is not True:
             return False, 'disabled'
         if name == 'grokbot' and not environment.get('AI_SERVICE_GROK_READY'):
@@ -527,7 +536,7 @@ def provider_readiness(name: str, *, env: dict[str, str] | None,
         if not isinstance(key_env, str) or not environment.get(key_env):
             return False, 'missing_credential'
         return True, 'ready'
-    if kind in {'gemini_api', 'openai_api', 'anthropic_api'}:
+    if kind in {'gemini_api', 'openai_api', 'anthropic_api', 'opencode_go'}:
         if item.get('enabled') is not True or item.get('api_usage_authorized') is not True:
             return False, 'disabled'
         key_env = item.get('key_env')

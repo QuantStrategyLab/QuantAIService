@@ -1,7 +1,7 @@
 name: PR risk gate
 
-# Copy to .github/workflows/risk-gate.yml and replace Pigbibi/PrGovernance with
-# the owner's governance repository (for example Pigbibi/PrGovernance).
+# Copy to .github/workflows/risk-gate.yml and replace CodeGovernanceLab/PrGovernance with
+# the owner's governance repository (for example CodeGovernanceLab/PrGovernance).
 # The job names in this file are the required status check contexts; keep them.
 
 on:
@@ -46,12 +46,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       issues: read
       pull-requests: read
       statuses: write
     steps:
       - name: Record label head
-        uses: Pigbibi/PrGovernance/pr-governance@8c101340aa4c19e634b59ed146341ed8aee42238
+        uses: CodeGovernanceLab/PrGovernance/pr-governance@04fe02dedfc2df1d66218511c43b8532b61f689d
         env:
           GOVERNANCE_OWNER_ID: ${{ vars.RISK_GATE_OWNER_ID }}
           GOVERNANCE_OWNER_LOGIN: ${{ vars.RISK_GATE_OWNER }}
@@ -85,7 +86,7 @@ jobs:
       cancel-in-progress: true
     steps:
       - name: Evaluate
-        uses: Pigbibi/PrGovernance/pr-governance@8c101340aa4c19e634b59ed146341ed8aee42238
+        uses: CodeGovernanceLab/PrGovernance/pr-governance@04fe02dedfc2df1d66218511c43b8532b61f689d
         env:
           GOVERNANCE_OWNER_ID: ${{ vars.RISK_GATE_OWNER_ID }}
           GOVERNANCE_OWNER_LOGIN: ${{ vars.RISK_GATE_OWNER }}
