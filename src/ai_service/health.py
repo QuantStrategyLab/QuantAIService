@@ -45,7 +45,7 @@ def parse_retry_after_seconds(headers: dict[str, str] | None, *, now: float | No
     trimmed = raw.strip()
     if not trimmed:
         return None
-    if trimmed.isdigit():
+    if trimmed.isascii() and trimmed.isdigit():
         parsed = int(trimmed)
         if parsed >= 1:
             return min(parsed, MAX_COOLDOWN_SECONDS)

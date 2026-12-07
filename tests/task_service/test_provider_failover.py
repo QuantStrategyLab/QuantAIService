@@ -327,7 +327,13 @@ class ProviderFailoverTests(unittest.TestCase):
             gem_transport = _StubTransport(lambda _url: HttpReply(200, json.dumps(gem_payload).encode()))
             providers = {
                 'opencode_api': OpenCodeGoAPIProvider(lambda: 'oc-key', model='glm-5.3', api_usage_authorized=True, transport=oc_transport),
-                'gemini': GeminiProvider(lambda: 'gem-key', model='gemini-2.5-flash', api_usage_authorized=True, transport=gem_transport),
+                'gemini': GeminiProvider(
+                    lambda: 'gem-key',
+                    model='gemini-2.5-flash',
+                    api_usage_authorized=True,
+                    transport=gem_transport,
+                    tier_models={'simple': ['gemini-2.5-flash', 'gemini-2.5-flash-lite']},
+                ),
             }
             policy = Policy(
                 providers={'api': 'opencode_api', 'api:gemini': 'gemini'},
@@ -358,6 +364,59 @@ class ProviderFailoverTests(unittest.TestCase):
             self.assertLessEqual(oc_health['cooldown_until'], time.time() + 125)
             with runtime.connection() as conn:
                 self.assertEqual(conn.execute('SELECT COUNT(*) FROM task_fallbacks').fetchone()[0], 0)
+
+    def test_runtime_api_handoff_uses_select_api_model_and_rejects_non_ascii_retry_after(self):
+        self.assertIsNone(parse_retry_after_seconds({'Retry-After': '²'}))
+        with tempfile.TemporaryDirectory() as tmp:
+            oc_transport = _StubTransport(lambda _url: HttpReply(402, b'billing exhausted'))
+            gem_payload = {
+                'modelVersion': 'gemini-2.5-flash-lite',
+                'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': json.dumps({'ok': True})}]}}],
+            }
+            gem_transport = _StubTransport(lambda _url: HttpReply(200, json.dumps(gem_payload).encode()))
+            providers = {
+                'opencode_api': OpenCodeGoAPIProvider(lambda: 'oc-key', model='glm-5.3', api_usage_authorized=True, transport=oc_transport),
+                'gemini': GeminiProvider(
+                    lambda: 'gem-key',
+                    model='gemini-2.5-flash',
+                    api_usage_authorized=True,
+                    transport=gem_transport,
+                    tier_models={'simple': ['gemini-2.5-flash', 'gemini-2.5-flash-lite']},
+                ),
+            }
+            policy = Policy(
+                providers={'api': 'opencode_api', 'api:gemini': 'gemini'},
+                models={'opencode_api': {'glm-5.3'}, 'gemini': {'gemini-2.5-flash', 'gemini-2.5-flash-lite'}},
+                routing=ROUTING,
+            )
+            selected: list[tuple[str, str]] = []
+
+            def select_api_model(provider_name, _req, decision, _admitted):
+                chosen = 'gemini-2.5-flash-lite' if provider_name == 'gemini' else decision.model
+                selected.append((provider_name, chosen))
+                return chosen
+
+            runtime = TaskRuntime(
+                Path(tmp) / 'select.db',
+                providers,
+                {'ExampleOrg/Repo': policy},
+                provider_ready=lambda name, _owner: (name in providers, 'ready'),
+                select_api_model=select_api_model,
+            )
+            req = {
+                'scenario': 'api_failover',
+                'objective': 'select api model on handoff',
+                'materials': [],
+                'output_schema': {'type': 'object', 'properties': {'ok': {'type': 'boolean'}}, 'required': ['ok']},
+            }
+            task = runtime.submit('ExampleOrg/Repo', 'sel-1', req)
+            self.assertEqual(task['provider'], 'opencode_api')
+            runtime.tick()
+            runtime.tick()
+            done = runtime.get('ExampleOrg/Repo', task['id'])
+            self.assertEqual(done['status'], 'completed')
+            self.assertEqual(done['provider'], 'gemini')
+            self.assertIn(('gemini', 'gemini-2.5-flash-lite'), selected)
 
 
 if __name__ == '__main__':

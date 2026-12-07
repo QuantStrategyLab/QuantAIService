@@ -528,7 +528,8 @@ class TaskRuntime:
         if not isinstance(fallbacks, list) or not fallbacks:
             return False
         req = dict(current['request'])
-        mode = req.get('mode')
+        current_provider = self.providers.get(current['provider'])
+        mode = req.get('mode') or getattr(current_provider, 'mode', None)
         tier = req.get('complexity', 'standard')
         for idx, fb in enumerate(fallbacks):
             if not isinstance(fb, dict):
