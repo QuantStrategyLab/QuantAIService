@@ -94,7 +94,8 @@ def _resolve_cooldown_seconds(
             if override >= 1:
                 base = override
         except ValueError:
-            pass
+            # Ignore invalid env overrides and keep the default cooldown.
+            base = DEFAULT_COOLDOWN_SECONDS.get(reason, 900)
     multiplier = min(4, 2 ** max(0, consecutive_failures - 1))
     return min(MAX_COOLDOWN_SECONDS, base * multiplier)
 
