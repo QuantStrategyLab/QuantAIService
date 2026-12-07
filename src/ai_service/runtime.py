@@ -551,6 +551,10 @@ class TaskRuntime:
                 if self.provider_health_for(fb_provider)['cooling_down']:
                     continue
             admitted = policy.models.get(fb_provider, set())
+            if mode == 'api':
+                tier_checker = self.any_tier_model if self.any_tier_model is not None else self.allows_tier_model
+                if tier_checker is not None and not tier_checker(fb_provider, owner, tier, fb_model):
+                    continue
             resolved_model = fb_model
             if mode == 'api' and self.select_api_model is not None:
                 probe_req = {k: v for k, v in req.items() if k != 'model'}
@@ -567,6 +571,8 @@ class TaskRuntime:
                 except (RuntimeError, ValueError, LookupError):
                     continue
             if resolved_model not in admitted:
+                continue
+            if mode == 'api' and self.allows_tier_model is not None and not self.allows_tier_model(fb_provider, owner, tier, resolved_model):
                 continue
             updated_request = dict(req)
             updated_request['model'] = resolved_model

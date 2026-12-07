@@ -418,6 +418,39 @@ class ProviderFailoverTests(unittest.TestCase):
             self.assertEqual(done['provider'], 'gemini')
             self.assertIn(('gemini', 'gemini-2.5-flash-lite'), selected)
 
+    def test_runtime_handoff_skips_tier_model_mismatch_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            oc_transport = _StubTransport(lambda _url: HttpReply(402, b'billing exhausted'))
+            gem_transport = _StubTransport(lambda _url: HttpReply(200, b'{}'))
+            providers = {
+                'opencode_api': OpenCodeGoAPIProvider(lambda: 'oc-key', model='glm-5.3', api_usage_authorized=True, transport=oc_transport),
+                'gemini': GeminiProvider(lambda: 'gem-key', model='gemini-2.5-flash', api_usage_authorized=True, transport=gem_transport),
+            }
+            policy = Policy(
+                providers={'api': 'opencode_api', 'api:gemini': 'gemini'},
+                models={'opencode_api': {'glm-5.3'}, 'gemini': {'gemini-2.5-flash'}},
+                routing=ROUTING,
+            )
+            runtime = TaskRuntime(
+                Path(tmp) / 'tier_mismatch.db',
+                providers,
+                {'ExampleOrg/Repo': policy},
+                provider_ready=lambda name, _owner: (name in providers, 'ready'),
+                allows_tier_model=lambda name, _owner, _tier, _model: name != 'gemini',
+            )
+            req = {
+                'scenario': 'api_failover',
+                'objective': 'enforce tier checker on handoff',
+                'materials': [],
+                'output_schema': {'type': 'object', 'properties': {'ok': {'type': 'boolean'}}, 'required': ['ok']},
+            }
+            task = runtime.submit('ExampleOrg/Repo', 'tm-1', req)
+            runtime.tick()
+            done = runtime.get('ExampleOrg/Repo', task['id'])
+            self.assertEqual(done['status'], 'failed')
+            self.assertEqual(done['provider'], 'opencode_api')
+            self.assertEqual(len(gem_transport.calls), 0)
+
 
 if __name__ == '__main__':
     unittest.main()
