@@ -5,6 +5,7 @@ import base64
 import json
 
 from .gemini import MODEL_PATTERN, _strict_json, matches_model, validate_tier_models
+from .health import classify_rejection_cooldown, parse_retry_after_seconds
 from .runtime import ProviderReply, SubmissionRejected
 from .transport import PublicHTTPS, json_body
 
@@ -171,7 +172,12 @@ def select_api_model(provider_type, key_client, *, tier_models, tier, decision_m
         if provider_type == 'openai_api' and reply.status in {401, 403} and _is_missing_model_read_scope(reply.body):
             return model
         if reply.status != 200:
-            raise SubmissionRejected('model availability check was rejected')
+            raise SubmissionRejected(
+                'model availability check was rejected',
+                http_status=reply.status,
+                cooldown_reason=classify_rejection_cooldown(reply.status),
+                retry_after_seconds=parse_retry_after_seconds(getattr(reply, 'headers', None)),
+            )
         try:
             metadata = _strict_json(reply.body)
         except (ValueError, TypeError, UnicodeError):
@@ -253,8 +259,13 @@ class ChatGPTPlanProvider:
         reply = self._transport.request('https://api.openai.com/v1/responses',
             body=json_body(body), headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token,
                                           'Accept': 'text/event-stream'})
-        if reply.status in {400, 401, 403, 404, 422, 429}:
-            raise SubmissionRejected('inference was rejected')
+        if reply.status in {400, 401, 402, 403, 404, 422, 429}:
+            raise SubmissionRejected(
+                'inference was rejected',
+                http_status=reply.status,
+                cooldown_reason=classify_rejection_cooldown(reply.status),
+                retry_after_seconds=parse_retry_after_seconds(getattr(reply, 'headers', None)),
+            )
         if reply.status != 200:
             raise RuntimeError('inference acceptance is unknown')
         ok, response = _parse_openai_response(reply.body)
@@ -329,8 +340,13 @@ class OpenAIAPIProvider:
             headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key},
             body=json_body(body), timeout=timeout,
         )
-        if reply.status in {400, 401, 403, 404, 422, 429}:
-            raise SubmissionRejected('inference was rejected')
+        if reply.status in {400, 401, 402, 403, 404, 422, 429}:
+            raise SubmissionRejected(
+                'inference was rejected',
+                http_status=reply.status,
+                cooldown_reason=classify_rejection_cooldown(reply.status),
+                retry_after_seconds=parse_retry_after_seconds(getattr(reply, 'headers', None)),
+            )
         if reply.status != 200:
             raise RuntimeError('inference acceptance is unknown')
         ok, response = _parse_openai_response(reply.body)
@@ -433,8 +449,13 @@ class AnthropicAPIProvider:
             headers={'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01'},
             body=json_body(body), timeout=timeout,
         )
-        if reply.status in {400, 401, 403, 404, 422, 429}:
-            raise SubmissionRejected('inference was rejected')
+        if reply.status in {400, 401, 402, 403, 404, 422, 429}:
+            raise SubmissionRejected(
+                'inference was rejected',
+                http_status=reply.status,
+                cooldown_reason=classify_rejection_cooldown(reply.status),
+                retry_after_seconds=parse_retry_after_seconds(getattr(reply, 'headers', None)),
+            )
         if reply.status != 200:
             raise RuntimeError('inference acceptance is unknown')
         try:
@@ -562,8 +583,13 @@ class OpenCodeGoAPIProvider:
             headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key},
             body=json_body(body), timeout=timeout,
         )
-        if reply.status in {400, 401, 403, 404, 422, 429}:
-            raise SubmissionRejected('inference was rejected')
+        if reply.status in {400, 401, 402, 403, 404, 422, 429}:
+            raise SubmissionRejected(
+                'inference was rejected',
+                http_status=reply.status,
+                cooldown_reason=classify_rejection_cooldown(reply.status),
+                retry_after_seconds=parse_retry_after_seconds(getattr(reply, 'headers', None)),
+            )
         if reply.status != 200:
             raise RuntimeError('inference acceptance is unknown')
         try:

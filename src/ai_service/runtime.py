@@ -17,6 +17,13 @@ from typing import Any
 from jsonschema import Draft202012Validator, ValidationError
 from referencing.exceptions import Unresolvable
 
+from .health import (
+    get_provider_health,
+    initialize_provider_health,
+    list_provider_health,
+    record_provider_failure,
+    record_provider_success,
+)
 from .routing import RoutingDecision, RoutingError, decide_route
 
 
@@ -30,6 +37,19 @@ class NotFound(LookupError):
 
 class SubmissionRejected(ValueError):
     """Provider has positively confirmed that no external run started."""
+
+    def __init__(
+        self,
+        message: str = 'submission rejected',
+        *,
+        http_status: int | None = None,
+        cooldown_reason: str | None = None,
+        retry_after_seconds: int | None = None,
+    ):
+        super().__init__(message)
+        self.http_status = http_status
+        self.cooldown_reason = cooldown_reason
+        self.retry_after_seconds = retry_after_seconds
 
 
 @dataclass(frozen=True)
@@ -110,7 +130,10 @@ class TaskRuntime:
                     task_id TEXT NOT NULL, idem TEXT NOT NULL, body TEXT NOT NULL,
                     revision INTEGER NOT NULL, created REAL NOT NULL,
                     PRIMARY KEY(task_id, idem));
+                CREATE TABLE IF NOT EXISTS task_fallbacks (
+                    task_id TEXT PRIMARY KEY, fallbacks TEXT NOT NULL);
             ''')
+            initialize_provider_health(db)
         os.chmod(self.path, 0o600)
 
     @contextmanager
@@ -133,11 +156,49 @@ class TaskRuntime:
         result['result_kind'] = 'advisory'
         return result
 
+    def provider_health_for(self, provider: str, *, now: float | None = None) -> dict[str, Any]:
+        with self.connection(read_only=True) as db:
+            return get_provider_health(db, provider, now=now)
+
+    def provider_health(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        with self.connection(read_only=True) as db:
+            return list_provider_health(db, now=now)
+
+    def _effective_provider_ready(self, name: str, owner: str, *, now: float | None = None) -> tuple[bool, str]:
+        if self.provider_ready is None:
+            return False, 'unavailable'
+        ready, detail = self.provider_ready(name, owner)
+        if not ready:
+            return ready, detail
+        health = self.provider_health_for(name, now=now)
+        if health['cooling_down']:
+            return False, f"cooldown:{health['reason'] or 'unavailable'}"
+        return True, detail
+
+    def _record_rejection_health(self, provider: str, exc: SubmissionRejected, *, now: float | None = None) -> None:
+        if not exc.cooldown_reason:
+            return
+        with self.connection() as db:
+            record_provider_failure(
+                db,
+                provider,
+                reason=exc.cooldown_reason,
+                http_status=exc.http_status,
+                retry_after_seconds=exc.retry_after_seconds,
+                now=now,
+            )
+
+    def _record_success_health(self, provider: str, *, now: float | None = None) -> None:
+        with self.connection() as db:
+            record_provider_success(db, provider, now=now)
+
     def _state(self, db, task_id, status, *, recorded_at=None, **fields):
         recorded_at = time.time() if recorded_at is None else recorded_at
         fields.update(status=status, updated=recorded_at)
         db.execute('UPDATE tasks SET ' + ','.join(f'{key}=?' for key in fields) + ' WHERE id=?', (*fields.values(), task_id))
         db.execute('INSERT INTO events(task_id,status,created) VALUES(?,?,?)', (task_id, status, recorded_at))
+        if status in TERMINAL:
+            db.execute('DELETE FROM task_fallbacks WHERE task_id=?', (task_id,))
 
     def submit(self, owner, idempotency_key, request):
         policy = self.policies.get(owner)
@@ -200,6 +261,9 @@ class TaskRuntime:
                         name, request, temp_decision, policy.models.get(name, set()),
                     )
                 except SubmissionRejected as exc:
+                    if exc.cooldown_reason:
+                        self._record_rejection_health(name, exc)
+                        raise LookupError(str(exc)) from exc
                     if str(exc) == 'no approved tier model is available':
                         raise LookupError(str(exc)) from exc
                     raise
@@ -207,7 +271,7 @@ class TaskRuntime:
             try:
                 decision = decide_route(
                     policy.routing, request, project=owner,
-                    provider_ready=lambda name: self.provider_ready(name, owner),
+                    provider_ready=lambda name: self._effective_provider_ready(name, owner),
                     provider_mode=pm_fn,
                     allows_tier_model=(
                         (lambda name, tier, model: self.allows_tier_model(name, owner, tier, model))
@@ -218,6 +282,7 @@ class TaskRuntime:
                         if self.any_tier_model is not None else None
                     ),
                     select_api_model=_select_api_model if self.select_api_model is not None else None,
+                    provider_health=self.provider_health_for,
                 )
                 chosen_model = decision.model
             except (RoutingError, SubmissionRejected) as exc:
@@ -229,7 +294,9 @@ class TaskRuntime:
             request['complexity'] = decision.tier
             request['reasoning_effort'] = decision.reasoning_effort
             provider_name = decision.provider
+            stored_fallbacks = _json(list(decision.fallbacks)) if decision.fallbacks else None
         else:
+            stored_fallbacks = None
             if 'scenario' in request or 'complexity' in request or 'reasoning_effort' in request:
                 raise ValueError('scenario routing fields require project routing configuration')
             model = request['model']
@@ -259,8 +326,13 @@ class TaskRuntime:
             active = db.execute("SELECT COUNT(*) FROM tasks WHERE owner=? AND status NOT IN ('completed','failed','invalid_output','cancelled')", (owner,)).fetchone()[0]
             if active >= policy.max_active:
                 raise Conflict('project active task quota exhausted')
-            db.execute('INSERT INTO tasks(id,owner,idem,digest,provider,request,status,created,updated,deadline) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                       (task_id, owner, idempotency_key, digest, provider_name, body, 'queued', now, now, now + timeout))
+            db.execute(
+                'INSERT INTO tasks(id,owner,idem,digest,provider,request,status,created,updated,deadline) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?)',
+                (task_id, owner, idempotency_key, digest, provider_name, body, 'queued', now, now, now + timeout),
+            )
+            if stored_fallbacks is not None:
+                db.execute('INSERT INTO task_fallbacks(task_id,fallbacks) VALUES(?,?)', (task_id, stored_fallbacks))
             db.execute('INSERT INTO events(task_id,status,created) VALUES(?,?,?)', (task_id, 'queued', now))
         return self.get(owner, task_id)
 
@@ -441,50 +513,156 @@ class TaskRuntime:
         finally:
             os.close(fd)
 
+    def _handoff_on_rejection(self, owner: str, task_id: str, current: dict[str, Any]) -> bool:
+        policy = self.policies.get(owner)
+        if policy is None or time.time() >= current['deadline']:
+            return False
+        with self.connection(read_only=True) as db:
+            raw_row = db.execute('SELECT fallbacks FROM task_fallbacks WHERE task_id=?', (task_id,)).fetchone()
+        if raw_row is None or not raw_row['fallbacks']:
+            return False
+        try:
+            fallbacks = json.loads(raw_row['fallbacks'])
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(fallbacks, list) or not fallbacks:
+            return False
+        req = dict(current['request'])
+        current_provider = self.providers.get(current['provider'])
+        mode = req.get('mode') or getattr(current_provider, 'mode', None)
+        tier = req.get('complexity', 'standard')
+        for idx, fb in enumerate(fallbacks):
+            if not isinstance(fb, dict):
+                continue
+            fb_provider = fb.get('provider')
+            fb_model = fb.get('model')
+            fb_effort = fb.get('reasoning_effort')
+            if (not isinstance(fb_provider, str) or not isinstance(fb_model, str)
+                    or fb_effort not in {'low', 'medium', 'high'}):
+                continue
+            provider_obj = self.providers.get(fb_provider)
+            if provider_obj is None or getattr(provider_obj, 'mode', None) != mode:
+                continue
+            if self.provider_ready is not None:
+                ready, _ = self._effective_provider_ready(fb_provider, owner)
+                if not ready:
+                    continue
+            else:
+                if self.provider_health_for(fb_provider)['cooling_down']:
+                    continue
+            admitted = policy.models.get(fb_provider, set())
+            if mode == 'api':
+                tier_checker = self.any_tier_model if self.any_tier_model is not None else self.allows_tier_model
+                if tier_checker is not None and not tier_checker(fb_provider, owner, tier, fb_model):
+                    continue
+            resolved_model = fb_model
+            if mode == 'api' and self.select_api_model is not None:
+                probe_req = {k: v for k, v in req.items() if k != 'model'}
+                probe_req['reasoning_effort'] = fb_effort
+                temp_decision = RoutingDecision(
+                    provider=fb_provider, scenario=req.get('scenario', ''), category=None, tier=tier,
+                    model=fb_model, reasoning_effort=fb_effort, mode='api', reason='',
+                )
+                try:
+                    resolved_model = self.select_api_model(fb_provider, probe_req, temp_decision, admitted)
+                except SubmissionRejected as exc:
+                    self._record_rejection_health(fb_provider, exc)
+                    continue
+                except (RuntimeError, ValueError, LookupError):
+                    continue
+            if resolved_model not in admitted:
+                continue
+            if mode == 'api' and self.allows_tier_model is not None and not self.allows_tier_model(fb_provider, owner, tier, resolved_model):
+                continue
+            updated_request = dict(req)
+            updated_request['model'] = resolved_model
+            updated_request['reasoning_effort'] = fb_effort
+            remaining = fallbacks[idx + 1:]
+            remaining_json = _json(remaining) if remaining else None
+            with self.connection() as db:
+                db.execute('BEGIN IMMEDIATE')
+                state = db.execute(
+                    'SELECT status,attempt,cancel_sent,provider FROM tasks WHERE id=? AND owner=?',
+                    (task_id, owner),
+                ).fetchone()
+                if (state is None or state['status'] != 'submitting' or state['attempt']
+                        or state['cancel_sent'] or state['provider'] != current['provider']):
+                    return False
+                now_ts = time.time()
+                db.execute(
+                    'UPDATE tasks SET provider=?,request=?,status=?,handle=NULL,error=NULL,updated=? WHERE id=?',
+                    (fb_provider, _json(updated_request), 'queued', now_ts, task_id),
+                )
+                if remaining_json is None:
+                    db.execute('DELETE FROM task_fallbacks WHERE task_id=?', (task_id,))
+                else:
+                    db.execute(
+                        'INSERT INTO task_fallbacks(task_id,fallbacks) VALUES(?,?) '
+                        'ON CONFLICT(task_id) DO UPDATE SET fallbacks=excluded.fallbacks',
+                        (task_id, remaining_json),
+                    )
+                db.execute('INSERT INTO events(task_id,status,created) VALUES(?,?,?)', (task_id, 'reassigned', now_ts))
+            return True
+        return False
+
     def _advance(self, row):
         task_id, owner = row['id'], row['owner']
         # Re-read after concurrent cancellation. Removed policy blocks new work,
         # while existing handles still need polling/cancellation.
         current = self.get(owner, task_id)
+        if current['status'] == 'queued':
+            for _ in range(8):
+                provider = self.providers.get(current['provider'])
+                if provider is None:
+                    return
+                with self.connection() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    state = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()[0]
+                    if state != 'queued':
+                        return
+                    if time.time() >= current['deadline']:
+                        self._state(db, task_id, 'cancelled', error='deadline_before_submission')
+                        return
+                    if owner not in self.policies:
+                        self._state(db, task_id, 'failed', error='project_policy_removed')
+                        return
+                    self._state(db, task_id, 'submitting')
+                try:
+                    handle = provider.submit({k: v for k, v in current['request'].items() if k != 'issue'}, task_id=task_id, owner=owner)
+                    if not isinstance(handle, dict) or not handle:
+                        raise ValueError('invalid provider handle')
+                    serialized = _json(handle)
+                except SubmissionRejected as exc:
+                    self._record_rejection_health(current['provider'], exc)
+                    if exc.cooldown_reason and self._handoff_on_rejection(owner, task_id, current):
+                        current = self.get(owner, task_id)
+                        continue
+                    with self.connection() as db:
+                        state = db.execute('SELECT status,attempt FROM tasks WHERE id=?', (task_id,)).fetchone()
+                        if state['status'] in {'submitting', 'cancel_requested'} and not state['attempt']:
+                            self._state(db, task_id, 'failed', error='submission_rejected')
+                    return
+                except Exception:
+                    with self.connection() as db:
+                        state = db.execute('SELECT status,attempt FROM tasks WHERE id=?', (task_id,)).fetchone()
+                        if state['status'] in {'submitting', 'cancel_requested'} and not state['attempt']:
+                            self._state(db, task_id, 'outcome_unknown', error='acceptance_unknown')
+                    return
+                self._record_success_health(current['provider'])
+                with self.connection() as db:
+                    state = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()[0]
+                    if state in {'submitting', 'cancel_requested'}:
+                        self._state(db, task_id, 'cancel_requested' if state == 'cancel_requested' else 'running', handle=serialized)
+                    else:
+                        db.execute('UPDATE tasks SET handle=? WHERE id=?', (serialized, task_id))
+                return
+            with self.connection() as db:
+                state = db.execute('SELECT status,attempt FROM tasks WHERE id=?', (task_id,)).fetchone()
+                if state['status'] in {'queued', 'submitting', 'cancel_requested'} and not state['attempt']:
+                    self._state(db, task_id, 'failed', error='submission_rejected')
+            return
         provider = self.providers.get(current['provider'])
         if provider is None:
-            return
-        if current['status'] == 'queued':
-            with self.connection() as db:
-                db.execute('BEGIN IMMEDIATE')
-                state = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()[0]
-                if state != 'queued':
-                    return
-                if time.time() >= current['deadline']:
-                    self._state(db, task_id, 'cancelled', error='deadline_before_submission')
-                    return
-                if owner not in self.policies:
-                    self._state(db, task_id, 'failed', error='project_policy_removed')
-                    return
-                self._state(db, task_id, 'submitting')
-            try:
-                handle = provider.submit({k: v for k, v in current['request'].items() if k != 'issue'}, task_id=task_id, owner=owner)
-                if not isinstance(handle, dict) or not handle:
-                    raise ValueError('invalid provider handle')
-                serialized = _json(handle)
-            except SubmissionRejected:
-                with self.connection() as db:
-                    state = db.execute('SELECT status,attempt FROM tasks WHERE id=?', (task_id,)).fetchone()
-                    if state['status'] in {'submitting', 'cancel_requested'} and not state['attempt']:
-                        self._state(db, task_id, 'failed', error='submission_rejected')
-                return
-            except Exception:
-                with self.connection() as db:
-                    state = db.execute('SELECT status,attempt FROM tasks WHERE id=?', (task_id,)).fetchone()
-                    if state['status'] in {'submitting', 'cancel_requested'} and not state['attempt']:
-                        self._state(db, task_id, 'outcome_unknown', error='acceptance_unknown')
-                return
-            with self.connection() as db:
-                state = db.execute('SELECT status FROM tasks WHERE id=?', (task_id,)).fetchone()[0]
-                if state in {'submitting', 'cancel_requested'}:
-                    self._state(db, task_id, 'cancel_requested' if state == 'cancel_requested' else 'running', handle=serialized)
-                else:
-                    db.execute('UPDATE tasks SET handle=? WHERE id=?', (serialized, task_id))
             return
         if current['status'] not in {'running', 'cancel_requested'}:
             return
