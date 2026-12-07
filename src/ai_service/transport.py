@@ -6,7 +6,7 @@ import ipaddress
 import json
 import socket
 import ssl
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 
@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 class HttpReply:
     status: int
     body: bytes
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 class TransportError(RuntimeError):
@@ -76,7 +77,10 @@ class PublicHTTPS:
                 payload = reply.read(self.max_response_bytes + 1)
                 if len(payload) > self.max_response_bytes:
                     raise TransportError('callback response exceeds limit')
-                return HttpReply(reply.status, payload)
+                getheader = getattr(reply, 'getheader', None)
+                retry_after = getheader('Retry-After') if callable(getheader) else None
+                safe_headers = {'retry-after': retry_after} if isinstance(retry_after, str) else {}
+                return HttpReply(reply.status, payload, headers=safe_headers)
             finally:
                 connection.close()
         except Exception:
