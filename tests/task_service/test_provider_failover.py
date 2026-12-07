@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
 from ai_service.gemini import GeminiProvider
-from ai_service.health import classify_rejection_cooldown, parse_retry_after_seconds
+from ai_service.health import (
+    MAX_COOLDOWN_SECONDS,
+    classify_rejection_cooldown,
+    initialize_provider_health,
+    parse_retry_after_seconds,
+    record_provider_failure,
+)
 from ai_service.inference import OpenCodeGoAPIProvider
 from ai_service.providers import ClaudeRoutineProvider, WebhookTriggerProvider
 from ai_service.routing import decide_route, provider_readiness
@@ -278,6 +285,79 @@ class ProviderFailoverTests(unittest.TestCase):
             self.assertEqual(t2['provider'], 'backup_hook')
             runtime.tick()
             self.assertEqual(len(routine_transport.calls), routine_calls)
+
+    def test_cooldown_backoff_caps_nonfinite_override_and_retry_after_propagation(self):
+        db = sqlite3.connect(':memory:')
+        db.row_factory = sqlite3.Row
+        initialize_provider_health(db)
+
+        # Non-finite / overflow PROVIDER_COOLDOWN_SECONDS must never raise OverflowError.
+        for bad in ('inf', 'Infinity', '1e999', 'nan', '-5', 'abc'):
+            h = record_provider_failure(
+                db, f'bad_{bad}', reason='rate_limited', http_status=429, now=1000.0,
+                env={'PROVIDER_COOLDOWN_SECONDS': bad},
+            )
+            self.assertEqual(h['cooldown_until'], 1900.0)
+
+        # Bounded exponential backoff: 1x -> 2x -> 4x -> 4x (capped at MAX_COOLDOWN_SECONDS).
+        h1 = record_provider_failure(db, 'exp', reason='rate_limited', http_status=429, now=1000.0, env={'PROVIDER_COOLDOWN_SECONDS': '100'})
+        h2 = record_provider_failure(db, 'exp', reason='rate_limited', http_status=429, now=1000.0, env={'PROVIDER_COOLDOWN_SECONDS': '100'})
+        h3 = record_provider_failure(db, 'exp', reason='rate_limited', http_status=429, now=1000.0, env={'PROVIDER_COOLDOWN_SECONDS': '100'})
+        h4 = record_provider_failure(db, 'exp', reason='rate_limited', http_status=429, now=1000.0, env={'PROVIDER_COOLDOWN_SECONDS': '100'})
+        self.assertEqual([h1['cooldown_until'], h2['cooldown_until'], h3['cooldown_until'], h4['cooldown_until']],
+                         [1100.0, 1200.0, 1400.0, 1400.0])
+
+        h_cap = record_provider_failure(db, 'capped', reason='billing_exhausted', http_status=402, now=1000.0,
+                                        env={'PROVIDER_COOLDOWN_SECONDS': '999999'})
+        self.assertEqual(h_cap['cooldown_until'], 1000.0 + MAX_COOLDOWN_SECONDS)
+
+        # Retry-After takes precedence over env override.
+        h_ra = record_provider_failure(db, 'ra', reason='rate_limited', http_status=429, retry_after_seconds=45, now=1000.0,
+                                       env={'PROVIDER_COOLDOWN_SECONDS': '500'})
+        self.assertEqual(h_ra['cooldown_until'], 1045.0)
+        db.close()
+
+        # End-to-end 429 + Retry-After header propagates into provider_health and cleans task_fallbacks on completion.
+        with tempfile.TemporaryDirectory() as tmp:
+            oc_transport = _StubTransport(lambda _url: HttpReply(429, b'rate limit', headers={'retry-after': '120'}))
+            gem_payload = {
+                'modelVersion': 'gemini-2.5-flash',
+                'candidates': [{'finishReason': 'STOP', 'content': {'parts': [{'text': json.dumps({'ok': True})}]}}],
+            }
+            gem_transport = _StubTransport(lambda _url: HttpReply(200, json.dumps(gem_payload).encode()))
+            providers = {
+                'opencode_api': OpenCodeGoAPIProvider(lambda: 'oc-key', model='glm-5.3', api_usage_authorized=True, transport=oc_transport),
+                'gemini': GeminiProvider(lambda: 'gem-key', model='gemini-2.5-flash', api_usage_authorized=True, transport=gem_transport),
+            }
+            policy = Policy(
+                providers={'api': 'opencode_api', 'api:gemini': 'gemini'},
+                models={'opencode_api': {'glm-5.3'}, 'gemini': {'gemini-2.5-flash'}},
+                routing=ROUTING,
+            )
+            runtime = TaskRuntime(
+                Path(tmp) / 'ra.db', providers, {'ExampleOrg/Repo': policy},
+                provider_ready=lambda name, _owner: (name in providers, 'ready'),
+            )
+            req = {
+                'scenario': 'api_failover',
+                'objective': 'retry-after check',
+                'materials': [],
+                'output_schema': {'type': 'object', 'properties': {'ok': {'type': 'boolean'}}, 'required': ['ok']},
+            }
+            before = time.time()
+            t = runtime.submit('ExampleOrg/Repo', 'ra-1', req)
+            runtime.tick()
+            runtime.tick()
+            done = runtime.get('ExampleOrg/Repo', t['id'])
+            self.assertEqual(done['status'], 'completed')
+            self.assertEqual(done['provider'], 'gemini')
+            oc_health = runtime.provider_health_for('opencode_api')
+            self.assertEqual(oc_health['reason'], 'rate_limited')
+            self.assertEqual(oc_health['http_status'], 429)
+            self.assertGreaterEqual(oc_health['cooldown_until'], before + 115)
+            self.assertLessEqual(oc_health['cooldown_until'], time.time() + 125)
+            with runtime.connection() as conn:
+                self.assertEqual(conn.execute('SELECT COUNT(*) FROM task_fallbacks').fetchone()[0], 0)
 
 
 if __name__ == '__main__':

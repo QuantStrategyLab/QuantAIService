@@ -5,6 +5,7 @@ fail-closed project admission or retrying ambiguous 5xx/timeout outcomes.
 """
 from __future__ import annotations
 
+import math
 import os
 import sqlite3
 import time
@@ -90,11 +91,11 @@ def _resolve_cooldown_seconds(
     base = DEFAULT_COOLDOWN_SECONDS.get(reason, 900)
     if isinstance(raw_override, str) and raw_override.strip():
         try:
-            override = int(float(raw_override.strip()))
-            if override >= 1:
-                base = override
-        except ValueError:
-            # Ignore invalid env overrides and keep the default cooldown.
+            parsed = float(raw_override.strip())
+            if math.isfinite(parsed) and parsed >= 1:
+                base = min(MAX_COOLDOWN_SECONDS, int(parsed))
+        except (ValueError, OverflowError):
+            # Ignore invalid or non-finite env overrides and keep the default cooldown.
             base = DEFAULT_COOLDOWN_SECONDS.get(reason, 900)
     multiplier = min(4, 2 ** max(0, consecutive_failures - 1))
     return min(MAX_COOLDOWN_SECONDS, base * multiplier)

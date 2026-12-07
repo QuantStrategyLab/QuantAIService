@@ -197,6 +197,8 @@ class TaskRuntime:
         fields.update(status=status, updated=recorded_at)
         db.execute('UPDATE tasks SET ' + ','.join(f'{key}=?' for key in fields) + ' WHERE id=?', (*fields.values(), task_id))
         db.execute('INSERT INTO events(task_id,status,created) VALUES(?,?,?)', (task_id, status, recorded_at))
+        if status in TERMINAL:
+            db.execute('DELETE FROM task_fallbacks WHERE task_id=?', (task_id,))
 
     def submit(self, owner, idempotency_key, request):
         policy = self.policies.get(owner)
@@ -561,7 +563,7 @@ class TaskRuntime:
                 except SubmissionRejected as exc:
                     self._record_rejection_health(fb_provider, exc)
                     continue
-                except Exception:
+                except (RuntimeError, ValueError, LookupError):
                     continue
             if resolved_model not in admitted:
                 continue
