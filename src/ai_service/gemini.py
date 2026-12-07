@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 
+from .health import classify_rejection_cooldown, parse_retry_after_seconds
 from .model_policy import MODEL_PATTERN, TIER_KEYS
 from .runtime import ProviderReply, SubmissionRejected
 from .transport import PublicHTTPS, json_body
@@ -122,8 +123,13 @@ class GeminiProvider:
             'https://generativelanguage.googleapis.com/v1beta/models/' + expected_model + ':generateContent',
             headers={'Content-Type': 'application/json', 'x-goog-api-key': key},
             body=json_body(body), timeout=timeout)
-        if reply.status in {400, 401, 403, 404, 422, 429}:
-            raise SubmissionRejected('inference was rejected')
+        if reply.status in {400, 401, 402, 403, 404, 422, 429}:
+            raise SubmissionRejected(
+                'inference was rejected',
+                http_status=reply.status,
+                cooldown_reason=classify_rejection_cooldown(reply.status),
+                retry_after_seconds=parse_retry_after_seconds(getattr(reply, 'headers', None)),
+            )
         if reply.status != 200:
             raise RuntimeError('inference acceptance is unknown')
         try:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from urllib.parse import urlsplit
 
+from .health import classify_rejection_cooldown, parse_retry_after_seconds
 from .runtime import SubmissionRejected
 from .transport import PublicHTTPS, json_body
 
@@ -42,7 +43,12 @@ class WebhookTriggerProvider:
         if reply.status >= 500:
             raise RuntimeError('agent trigger acceptance unknown')
         if not (200 <= reply.status < 300):
-            raise SubmissionRejected('agent webhook rejected the trigger')
+            raise SubmissionRejected(
+                'agent webhook rejected the trigger',
+                http_status=reply.status,
+                cooldown_reason=classify_rejection_cooldown(reply.status),
+                retry_after_seconds=parse_retry_after_seconds(getattr(reply, 'headers', None)),
+            )
 
     def cancel(self, handle):
         # No documented native cancellation API. The task tool exposes cancel_requested;
@@ -68,7 +74,12 @@ class GrokWebhookProvider(WebhookTriggerProvider):
             raise RuntimeError('routine acceptance unknown')
         if reply.status != 200:
             # Cursor explicitly documents non-200 as "a run did not start".
-            raise SubmissionRejected('native routine rejected the trigger')
+            raise SubmissionRejected(
+                'native routine rejected the trigger',
+                http_status=reply.status,
+                cooldown_reason=classify_rejection_cooldown(reply.status),
+                retry_after_seconds=parse_retry_after_seconds(getattr(reply, 'headers', None)),
+            )
 
 
 class ClaudeRoutineProvider(GrokWebhookProvider):
@@ -93,7 +104,12 @@ class ClaudeRoutineProvider(GrokWebhookProvider):
         if reply.status >= 500:
             raise RuntimeError('routine acceptance unknown')
         if reply.status != 200:
-            raise SubmissionRejected('native routine rejected the trigger')
+            raise SubmissionRejected(
+                'native routine rejected the trigger',
+                http_status=reply.status,
+                cooldown_reason=classify_rejection_cooldown(reply.status),
+                retry_after_seconds=parse_retry_after_seconds(getattr(reply, 'headers', None)),
+            )
 
 
 class GitHubDispatchProvider(WebhookTriggerProvider):
@@ -137,5 +153,10 @@ class GitHubDispatchProvider(WebhookTriggerProvider):
         if reply.status >= 500:
             raise RuntimeError('agent trigger acceptance unknown')
         if not (200 <= reply.status < 300):
-            raise SubmissionRejected('GitHub workflow dispatch rejected the trigger')
+            raise SubmissionRejected(
+                'GitHub workflow dispatch rejected the trigger',
+                http_status=reply.status,
+                cooldown_reason=classify_rejection_cooldown(reply.status),
+                retry_after_seconds=parse_retry_after_seconds(getattr(reply, 'headers', None)),
+            )
 

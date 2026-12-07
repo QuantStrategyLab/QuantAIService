@@ -80,6 +80,7 @@ class RoutingDecision:
     reasoning_effort: str
     mode: str
     reason: str
+    fallbacks: tuple[dict[str, str], ...] = ()
 
 
 def mask_project(project: str) -> str:
@@ -424,6 +425,7 @@ def decide_route(routing: dict, request: dict, *, project: str,
                  allows_tier_model: Callable[[str, str, str], bool] | None = None,
                  any_tier_model: Callable[[str, str, str], bool] | None = None,
                  select_api_model: Callable[[str, str, str], str] | None = None,
+                 provider_health: Callable[[str], dict[str, Any] | None] | None = None,
                  log: logging.Logger | None = None) -> RoutingDecision:
     routing = validate_routing_config(routing)
     scenario_id = request.get('scenario')
@@ -437,7 +439,46 @@ def decide_route(routing: dict, request: dict, *, project: str,
         raise RoutingError('request mode does not match scenario mode')
     category = configured.get('category')
     skips: list[str] = []
+    cooling_down: list[tuple[float, str, dict[str, str], str]] = []
     model_mismatch = False
+
+    def _build_fallbacks(chosen_provider: str) -> tuple[dict[str, str], ...]:
+        items: list[dict[str, str]] = []
+        for other in configured['providers']:
+            if other == chosen_provider:
+                continue
+            if provider_mode is not None:
+                other_mode = provider_mode(other)
+                if other_mode is not None and other_mode != effective_mode:
+                    continue
+            try:
+                other_entry = _tier_entry(routing, scenario_id, tier, other)
+            except RoutingError:
+                continue
+            items.append({
+                'provider': other,
+                'model': other_entry['model'],
+                'reasoning_effort': other_entry['reasoning_effort'],
+            })
+        return tuple(items)
+
+    def _finalize(chosen_provider: str, chosen_entry: dict[str, str], chosen_model: str,
+                  extra_note: str | None = None) -> RoutingDecision:
+        reason = f'scenario:{scenario_id};tier:{tier};mode:{effective_mode}'
+        if category:
+            reason = f'category:{category};' + reason
+        if skips:
+            reason += ';' + ';'.join(skips)
+        if extra_note:
+            reason += ';' + extra_note
+        decision = RoutingDecision(
+            provider=chosen_provider, scenario=scenario_id, category=category, tier=tier, model=chosen_model,
+            reasoning_effort=chosen_entry['reasoning_effort'], mode=effective_mode, reason=reason,
+            fallbacks=_build_fallbacks(chosen_provider),
+        )
+        _emit(log, project, decision)
+        return decision
+
     for provider in configured['providers']:
         if provider_mode is not None:
             pm = provider_mode(provider)
@@ -445,7 +486,8 @@ def decide_route(routing: dict, request: dict, *, project: str,
                 skips.append(f'skip:{provider}:mode_mismatch')
                 continue
         ready, detail = provider_ready(provider)
-        if not ready:
+        is_cooldown = (not ready) and isinstance(detail, str) and detail.startswith('cooldown:')
+        if not ready and not is_cooldown:
             skips.append(f'skip:{provider}:{detail}')
             continue
         try:
@@ -465,23 +507,30 @@ def decide_route(routing: dict, request: dict, *, project: str,
             if checker is not None and not checker(provider, tier, model):
                 skips.append(f'skip:{provider}:model_mismatch')
                 continue
+        if is_cooldown:
+            info = provider_health(provider) if provider_health is not None else None
+            until = float(info['cooldown_until']) if isinstance(info, dict) and info.get('cooldown_until') else float('inf')
+            cooling_down.append((until, provider, entry, model))
+            skips.append(f'skip:{provider}:{detail}')
+            continue
         if effective_mode == 'api' and select_api_model is not None:
             try:
                 model = select_api_model(provider, tier, model)
             except LookupError:
                 skips.append(f'skip:{provider}:model_unavailable')
                 continue
-        reason = f'scenario:{scenario_id};tier:{tier};mode:{effective_mode}'
-        if category:
-            reason = f'category:{category};' + reason
-        if skips:
-            reason += ';' + ';'.join(skips)
-        decision = RoutingDecision(
-            provider=provider, scenario=scenario_id, category=category, tier=tier, model=model,
-            reasoning_effort=entry['reasoning_effort'], mode=effective_mode, reason=reason,
-        )
-        _emit(log, project, decision)
-        return decision
+        return _finalize(provider, entry, model)
+    if cooling_down:
+        cooling_down.sort(key=lambda item: item[0])
+        for _, provider, entry, model in cooling_down:
+            chosen_model = model
+            if effective_mode == 'api' and select_api_model is not None:
+                try:
+                    chosen_model = select_api_model(provider, tier, model)
+                except LookupError:
+                    skips.append(f'skip:{provider}:model_unavailable')
+                    continue
+            return _finalize(provider, entry, chosen_model, extra_note=f'half_open:{provider}')
     if model_mismatch:
         raise RoutingError('model does not match complexity tier')
     raise RoutingError('no ready provider for scenario')
@@ -507,50 +556,65 @@ def _emit(log: logging.Logger | None, project: str, decision: RoutingDecision) -
 def provider_readiness(name: str, *, env: dict[str, str] | None,
                        configured_providers: dict[str, Any],
                        has_dot_subscription: bool,
-                       has_muse_subscription: bool = False) -> tuple[bool, str]:
+                       has_muse_subscription: bool = False,
+                       health: dict[str, Any] | None = None) -> tuple[bool, str]:
     """Fail-closed readiness probe used by submit-time routing."""
     item = configured_providers.get(name)
     if item is None:
         return False, 'not_configured'
     kind = item.get('type') if isinstance(item, dict) else None
     environment = env or {}
+    result: tuple[bool, str] = (False, 'unsupported')
     if kind == 'dot_events':
         if item.get('enabled') is not True:
-            return False, 'disabled'
-        return (True, 'ready') if has_dot_subscription else (False, 'no_subscription')
-    if kind == 'muse':
+            result = (False, 'disabled')
+        else:
+            result = (True, 'ready') if has_dot_subscription else (False, 'no_subscription')
+    elif kind == 'muse':
         if item.get('enabled') is not True:
-            return False, 'disabled'
-        if isinstance(item.get('url'), str) and item.get('url'):
+            result = (False, 'disabled')
+        elif isinstance(item.get('url'), str) and item.get('url'):
             key_env = item.get('key_env')
             if not isinstance(key_env, str) or not environment.get(key_env):
-                return False, 'missing_credential'
-            return True, 'ready'
-        return (True, 'ready') if has_muse_subscription else (False, 'no_subscription')
-    if kind in {'grok_webhook', 'claude_routine', 'github_dispatch'}:
+                result = (False, 'missing_credential')
+            else:
+                result = (True, 'ready')
+        else:
+            result = (True, 'ready') if has_muse_subscription else (False, 'no_subscription')
+    elif kind in {'grok_webhook', 'claude_routine', 'github_dispatch'}:
         if item.get('enabled') is not True:
-            return False, 'disabled'
-        if name == 'grokbot' and not environment.get('AI_SERVICE_GROK_READY'):
-            return False, 'grok_not_ready'
-        key_env = item.get('key_env')
-        if not isinstance(key_env, str) or not environment.get(key_env):
-            return False, 'missing_credential'
-        return True, 'ready'
-    if kind in {'gemini_api', 'openai_api', 'anthropic_api', 'opencode_go'}:
+            result = (False, 'disabled')
+        elif name == 'grokbot' and not environment.get('AI_SERVICE_GROK_READY'):
+            result = (False, 'grok_not_ready')
+        else:
+            key_env = item.get('key_env')
+            if not isinstance(key_env, str) or not environment.get(key_env):
+                result = (False, 'missing_credential')
+            else:
+                result = (True, 'ready')
+    elif kind in {'gemini_api', 'openai_api', 'anthropic_api', 'opencode_go'}:
         if item.get('enabled') is not True or item.get('api_usage_authorized') is not True:
-            return False, 'disabled'
-        key_env = item.get('key_env')
-        if not isinstance(key_env, str) or not environment.get(key_env):
-            return False, 'missing_credential'
-        return True, 'ready'
-    if kind == 'chatgpt_plan_oauth':
+            result = (False, 'disabled')
+        else:
+            key_env = item.get('key_env')
+            if not isinstance(key_env, str) or not environment.get(key_env):
+                result = (False, 'missing_credential')
+            else:
+                result = (True, 'ready')
+    elif kind == 'chatgpt_plan_oauth':
         if item.get('plan_usage_authorized') is not True:
-            return False, 'disabled'
-        token_env = item.get('token_env')
-        if not isinstance(token_env, str) or not environment.get(token_env):
-            return False, 'missing_credential'
-        return True, 'ready'
-    if kind in {'claudeduet', 'gemini_spark'}:
+            result = (False, 'disabled')
+        else:
+            token_env = item.get('token_env')
+            if not isinstance(token_env, str) or not environment.get(token_env):
+                result = (False, 'missing_credential')
+            else:
+                result = (True, 'ready')
+    elif kind in {'claudeduet', 'gemini_spark'}:
         # Pull-poll agents are served by the Cloudflare Worker only.
-        return False, 'disabled' if item.get('enabled') is not True else 'worker_only'
-    return False, 'unsupported'
+        result = (False, 'disabled' if item.get('enabled') is not True else 'worker_only')
+    if not result[0]:
+        return result
+    if isinstance(health, dict) and health.get('cooling_down') is True:
+        return False, f"cooldown:{health.get('reason') or 'unavailable'}"
+    return result
