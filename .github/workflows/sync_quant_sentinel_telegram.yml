@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   sync:
-    name: Sync org TG_TOKEN to GCP sentinel secrets
+    name: Sync org TELEGRAM_BOT_TOKEN to GCP sentinel secrets
     if: github.repository == 'QuantStrategyLab/QuantAIService' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -45,7 +45,7 @@ jobs:
       - name: Inspect or explicitly sync the approved Bot
         env:
           MAINTENANCE_MODE: ${{ inputs.mode }}
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           QUANT_SENTINEL_EXPECTED_BOT_ID_SHA256: ${{ vars.QUANT_SENTINEL_EXPECTED_BOT_ID_SHA256 }}
           QUANT_SENTINEL_SECRET_TARGETS_JSON: ${{ vars.QUANT_SENTINEL_SECRET_TARGETS_JSON }}
         run: |

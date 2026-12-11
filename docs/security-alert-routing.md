@@ -37,8 +37,8 @@ Code scanning alerts: read (`security_events:read` for an App); it is off in the
 scheduled workflow. Private-key rotation: generate a new key in the App settings,
 update the secret, then delete the old key in the App settings.
 
-Reuse the existing Telegram names: `TG_TOKEN`, `GLOBAL_TELEGRAM_CHAT_ID` and
-`vars.QUANT_SENTINEL_EXPECTED_BOT_ID_SHA256`. `TG_TOKEN` is already referenced by
+Reuse the existing Telegram names: `TELEGRAM_BOT_TOKEN`, `GLOBAL_TELEGRAM_CHAT_ID` and
+`vars.QUANT_SENTINEL_EXPECTED_BOT_ID_SHA256`. `TELEGRAM_BOT_TOKEN` is already referenced by
 the Sentinel workflow; the chat name is the existing Monitor routing contract.
 Repository-level name listings do not prove that inherited organization secrets
 are available. Verify their existing visibility/bindings before enabling; do not
