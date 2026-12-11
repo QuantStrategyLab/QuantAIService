@@ -9,3 +9,9 @@ SOXL、Global ETF、CN 研究入口在对应策略仓；平台候选修复在 Lo
 旧 Cloudflare 看板（`cloudflare/ai-gateway-dash` 与 `publish-ai-gateway-dash.yml`）仅保留历史提交记录，已从活动工作区移除；相关身份配置核对资料保留于本目录。云端旧服务停用和已部署工作流的切换按 V2 迁移进度推进。
 
 删除的源码与测试文件共 212 个。
+
+## 2026-12-11：V1 Quant Monitor 整体退役
+
+Owner 批准整体退役 V1 Quant Monitor（`ops/quant-monitor/`，含四市场生命周期漂移监控、Azure Blob 状态、运行诊断、日报消费与 VPS 部署脚本，以及 `quant-monitor-inputs`、`quant-monitor-operational-diagnosis`、`release-azure-monitor`、`ai-unit-alert-tests` 工作流）。它监控的 `cn_equity`、`crypto` 源仓已不存在，Binance 实盘已退出。QuantSentinel Telegram 密钥同步保留，移至 `scripts/sync_sentinel_secret.py`。V2 哨兵按 V2 Layer 3 范围另行建设，不恢复旧监控。
+
+云端收尾（Owner 执行）：停用 Azure 上的监控运行资源与存储、删除 `QUANT_MONITOR_*` 相关 GitHub secrets/vars 与 Azure 联邦凭据；若 VPS 上仍有 `codex-quant` / `codex-daily-briefing` / `quant-ai-unit-alerts` systemd 定时器，一并停用。
