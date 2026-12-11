@@ -14,4 +14,4 @@ SOXL、Global ETF、CN 研究入口在对应策略仓；平台候选修复在 Lo
 
 Owner 批准整体退役 V1 Quant Monitor（`ops/quant-monitor/`，含四市场生命周期漂移监控、Azure Blob 状态、运行诊断、日报消费与 VPS 部署脚本，以及 `quant-monitor-inputs`、`quant-monitor-operational-diagnosis`、`release-azure-monitor`、`ai-unit-alert-tests` 工作流）。它监控的 `cn_equity`、`crypto` 源仓已不存在，Binance 实盘已退出。QuantSentinel Telegram 密钥同步保留，移至 `scripts/sync_sentinel_secret.py`。V2 哨兵按 V2 Layer 3 范围另行建设，不恢复旧监控。
 
-云端收尾（Owner 执行）：停用 Azure 上的监控运行资源与存储、删除 `QUANT_MONITOR_*` 相关 GitHub secrets/vars 与 Azure 联邦凭据；若 VPS 上仍有 `codex-quant` / `codex-daily-briefing` / `quant-ai-unit-alerts` systemd 定时器，一并停用。
+云端收尾（Owner 已于 2026-12-11 核实）：QuantStrategyLab 量化系统在 Azure 上已没有任何资源，监控运行资源与存储均已不存在；日报只由 GCP Cloud Run 服务 `qsl-daily-digest` 经 Cloud Scheduler 发送。`QUANT_MONITOR_*` 相关 GitHub secrets/vars 与 Azure 联邦凭据的清理、以及 VPS 上是否仍有 `codex-quant` / `codex-daily-briefing` / `quant-ai-unit-alerts` systemd 定时器，本次未核实，仍由 Owner 确认。
