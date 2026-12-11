@@ -1,6 +1,7 @@
 """Manual Sentinel Secret maintenance using ADC; see ../AGENTS.md.
 
-Inspect is read-only. Sync appends versions after all targets pass preflight.
+Inspect is read-only. Sync appends versions after all targets pass preflight,
+then disables (never destroys) the older enabled versions of each target.
 The Bot token stays in process memory; uncertain writes are never retried.
 """
 from __future__ import annotations
@@ -13,19 +14,21 @@ import json
 import os
 from pathlib import Path
 import re
-from urllib import request as http
+from urllib import parse, request as http
 
 API = 'https://secretmanager.googleapis.com/v1/'
-PERMISSION = 'secretmanager.versions.add'
+PERMISSIONS = ['secretmanager.versions.add', 'secretmanager.versions.list', 'secretmanager.versions.disable']
+MAX_PAGES = 50
 TARGET = re.compile(r'projects/(?:[a-z][a-z0-9-]{4,61}[a-z0-9]|[0-9]+)/secrets/[A-Za-z0-9_-]{1,255}')
 
 
 class Failure(RuntimeError):
-    def __init__(self, code, *, versions_added=0, outcome_unknown=False):
+    def __init__(self, code, *, versions_added=0, outcome_unknown=False, versions_disabled=0):
         super().__init__(code)
         self.code = code
         self.versions_added = versions_added
         self.outcome_unknown = outcome_unknown
+        self.versions_disabled = versions_disabled
 
 
 class NoRedirect(http.HTTPRedirectHandler):
@@ -42,7 +45,7 @@ def make_request(credentials, auth_request, *, opener=None):
             credentials.before_request(auth_request, method, url, headers)
         elif not url.startswith('https://api.telegram.org/bot') or not url.endswith('/getMe'):
             raise Failure('invalid_endpoint')
-        req = http.Request(url, data=json.dumps(body).encode(), headers=headers, method=method)
+        req = http.Request(url, data=None if body is None else json.dumps(body).encode(), headers=headers, method=method)
         with opener.open(req, timeout=20) as response:
             raw = response.read(1024 * 1024 + 1)
         if len(raw) > 1024 * 1024:
@@ -65,6 +68,34 @@ def validate_configuration(mode, token, expected_bot_hash, targets):
         raise Failure('invalid_configuration')
 
 
+def disable_older_versions(name, new_version, request, done):
+    """Disable enabled versions older than new_version; done counts each success."""
+    number = int(new_version.rsplit('/', 1)[1])
+    older, token = [], ''
+    for _ in range(MAX_PAGES):
+        query = {'filter': 'state:ENABLED', 'pageSize': 100}
+        if token:
+            query['pageToken'] = token
+        page = request('GET', API + name + '/versions?' + parse.urlencode(query), None)
+        versions = page.get('versions', [])
+        if not isinstance(versions, list):
+            raise ValueError('invalid_list')
+        for item in versions:
+            version = str(item.get('name', '')) if isinstance(item, dict) else ''
+            if not re.fullmatch(re.escape(name) + r'/versions/[0-9]+', version):
+                raise ValueError('invalid_list')
+            if item.get('state') == 'ENABLED' and int(version.rsplit('/', 1)[1]) < number:
+                older.append(version)
+        token = page.get('nextPageToken', '')
+        if not token:
+            break
+    else:
+        raise ValueError('too_many_pages')
+    for version in older:
+        request('POST', API + version + ':disable', {})
+        done.append(version)
+
+
 def maintain(*, mode, token, expected_bot_hash, targets, request):
     validate_configuration(mode, token, expected_bot_hash, targets)
     try:
@@ -82,17 +113,18 @@ def maintain(*, mode, token, expected_bot_hash, targets, request):
         raise Failure('bot_check_failed') from None
     for name in targets:
         try:
-            permissions = request('POST', API + name + ':testIamPermissions', {'permissions': [PERMISSION]})
+            permissions = request('POST', API + name + ':testIamPermissions', {'permissions': PERMISSIONS})
             granted = permissions.get('permissions', [])
             if not isinstance(granted, list) or not all(isinstance(value, str) for value in granted):
                 raise Failure('permission_check_failed')
-            if PERMISSION not in granted:
+            if not set(PERMISSIONS) <= set(granted):
                 raise Failure('target_permission_missing')
         except Failure:
             raise
         except Exception:
             raise Failure('permission_check_failed') from None
-    added = 0
+    added = disabled = 0
+    disable_failures = 0
     if mode == 'sync':
         payload = {'payload': {'data': base64.b64encode(token.encode()).decode()}}
         for name in targets:
@@ -103,8 +135,17 @@ def maintain(*, mode, token, expected_bot_hash, targets, request):
             except Exception:
                 raise Failure('write_outcome_unknown', versions_added=added, outcome_unknown=True) from None
             added += 1
+            done = []
+            try:
+                disable_older_versions(name, version['name'], request, done)
+            except Exception:
+                disable_failures += 1
+            disabled += len(done)
+    if disable_failures:
+        raise Failure('old_version_disable_failed', versions_added=added, versions_disabled=disabled)
     return {'status': 'verified' if mode == 'inspect' else 'completed', 'mode': mode,
-            'bot_identity_verified': True, 'permissions_verified': len(targets), 'versions_added': added}
+            'bot_identity_verified': True, 'permissions_verified': len(targets), 'versions_added': added,
+            'versions_disabled': disabled}
 
 
 def main():
@@ -128,10 +169,11 @@ def main():
             targets=targets, request=make_request(credentials, Request()))
     except Failure as error:
         result = {'status': 'failed', 'reason': error.code, 'mode': args.mode,
-                  'confirmed_versions_added': error.versions_added, 'write_outcome_unknown': error.outcome_unknown}
+                  'confirmed_versions_added': error.versions_added, 'versions_disabled': error.versions_disabled,
+                  'write_outcome_unknown': error.outcome_unknown}
     except Exception:
         result = {'status': 'failed', 'reason': 'client_initialization_failed', 'mode': args.mode,
-                  'confirmed_versions_added': 0, 'write_outcome_unknown': False}
+                  'confirmed_versions_added': 0, 'versions_disabled': 0, 'write_outcome_unknown': False}
     args.receipt.write_text(json.dumps(result, sort_keys=True) + '\n')
     print(json.dumps(result, sort_keys=True))
     return 0 if result['status'] in {'verified', 'completed'} else 1
