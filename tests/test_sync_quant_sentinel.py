@@ -11,7 +11,7 @@ from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location(
     'sync_sentinel_secret', Path(__file__).resolve().parents[1]
-    / 'ops/quant-monitor/scripts/sync_sentinel_secret.py')
+    / 'scripts/sync_sentinel_secret.py')
 maintenance = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(maintenance)
 TOKEN = 'synthetic-only-not-a-credential'

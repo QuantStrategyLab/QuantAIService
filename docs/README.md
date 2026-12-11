@@ -21,17 +21,13 @@
 - [Security alert routing](security-alert-routing.md): hourly alert polling,
   credential readiness, delivery checkpoints and counts-only verification.
 
-- [Quant Monitor by task](../ops/quant-monitor/README.md#reading-by-task): operation, notification and deployment sections. Monitoring is evidence-only; deployment has separate qualification requirements.
-
-The Actions-only [saved-observation diagnosis caller](../scripts/diagnose_monitor_oidc.py)
-keeps its existing protected-main workflow identity and local CLI. Its optional
-`diagnose(..., checkpoint=...)` callback lets a shared-state adapter durably save
-the submission intent, accepted job and final receipt under one retained claim.
-The callback must raise on an uncertain write; the caller then stops before the
-next request or success response. This hook alone does not migrate the workflow:
-the adapter must restore the original observations and all daily checkpoints
-(including unknown outcomes), hold the common state claim, and have approved
-storage access before a hosted runner can replace the source host.
+- The V1 Quant Monitor (four-domain lifecycle drift monitor with Azure Blob state,
+  its operational diagnosis and daily briefing) was retired on 2026-12-11. Its
+  source is in Git history before that date. A V2 sentinel will be rebuilt under
+  the V2 Layer 3 scope instead of reviving it.
+- [QuantSentinel Telegram secret sync](../scripts/sync_sentinel_secret.py): manual
+  workflow that verifies the approved bot and appends the org token to the GCP
+  sentinel secrets.
 
 The hosted diagnosis workflow uses the existing hashed Linux runtime lock and
 direct Google Workload Identity Federation. `QUANT_MONITOR_GCP_WIF_PROVIDER`
