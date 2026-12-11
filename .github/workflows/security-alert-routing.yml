@@ -92,7 +92,7 @@ jobs:
         env:
           QSL_SECURITY_ALERTS_TOKEN: ${{ steps.qsl_alerts.outputs.token }}
           PIGBIBI_SECURITY_ALERTS_TOKEN: ${{ steps.pigbibi_alerts.outputs.token }}
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           GLOBAL_TELEGRAM_CHAT_ID: ${{ secrets.GLOBAL_TELEGRAM_CHAT_ID }}
           QUANT_SENTINEL_EXPECTED_BOT_ID_SHA256: ${{ vars.QUANT_SENTINEL_EXPECTED_BOT_ID_SHA256 }}
         run: |
