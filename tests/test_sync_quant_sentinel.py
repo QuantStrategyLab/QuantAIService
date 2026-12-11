@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from urllib import parse
 
 
 SPEC = importlib.util.spec_from_file_location(
@@ -20,13 +21,21 @@ TARGETS = ['projects/example-' + suffix + '/secrets/sentinel-token' for suffix i
 
 
 class Requests:
-    def __init__(self, *, bad_permission=None, write_failure=None, wrong_version=False, bot_id=12345):
+    def __init__(self, *, bad_permission=None, write_failure=None, wrong_version=False, bot_id=12345,
+                 missing=None, enabled=(1, 2), page_size=100, list_failure=False, disable_failure=None):
         self.calls = []
         self.bad_permission = bad_permission
         self.write_failure = write_failure
         self.wrong_version = wrong_version
         self.bot_id = bot_id
         self.writes = 0
+        self.missing = missing
+        self.enabled = list(enabled)
+        self.page_size = page_size
+        self.list_failure = list_failure
+        self.disable_failure = disable_failure
+        self.disabled = []
+        self.disable_attempts = 0
 
     def __call__(self, method, url, body):
         self.calls.append((method, url, body))
@@ -35,13 +44,31 @@ class Requests:
         if url.endswith(':testIamPermissions'):
             if self.bad_permission is not None and TARGETS[self.bad_permission] in url:
                 return {'permissions': []}
-            return {'permissions': ['secretmanager.versions.add']}
+            return {'permissions': [value for value in body['permissions'] if value != self.missing]}
+        if method == 'GET':
+            if self.list_failure:
+                raise OSError('list failed')
+            name = url.removeprefix('https://secretmanager.googleapis.com/v1/').split('/versions?')[0]
+            query = parse.parse_qs(parse.urlsplit(url).query)
+            self.assertion_filter = query['filter']
+            start = int(query.get('pageToken', ['0'])[0])
+            chunk = self.enabled[start:start + self.page_size]
+            page = {'versions': [{'name': name + '/versions/' + str(n), 'state': 'ENABLED'} for n in chunk]}
+            if start + self.page_size < len(self.enabled):
+                page['nextPageToken'] = str(start + self.page_size)
+            return page
+        if url.endswith(':disable'):
+            self.disable_attempts += 1
+            if self.disable_failure == self.disable_attempts:
+                raise OSError('disable failed')
+            self.disabled.append(url)
+            return {}
         self.writes += 1
         if self.write_failure == self.writes:
             raise OSError('sensitive upstream context must never escape')
         if self.wrong_version:
             return {'name': TARGETS[-1] + '/versions/1'}
-        return {'name': url.removeprefix('https://secretmanager.googleapis.com/v1/').removesuffix(':addVersion') + '/versions/1'}
+        return {'name': url.removeprefix('https://secretmanager.googleapis.com/v1/').removesuffix(':addVersion') + '/versions/3'}
 
 
 def run(requests, *, mode='inspect', targets=None, token=TOKEN, bot_hash=BOT_HASH):
@@ -64,9 +91,61 @@ class SentinelMaintenanceTests(unittest.TestCase):
         result = run(requests, mode='sync')
         self.assertEqual(result['versions_added'], 4)
         self.assertTrue(all(url.endswith(':testIamPermissions') for _, url, _ in requests.calls[1:5]))
-        self.assertTrue(all(url.endswith(':addVersion') for _, url, _ in requests.calls[5:]))
-        for _, _, body in requests.calls[5:]:
+        writes = [body for _, url, body in requests.calls[5:] if url.endswith(':addVersion')]
+        self.assertEqual(len(writes), 4)
+        for body in writes:
             self.assertEqual(base64.b64decode(body['payload']['data']), TOKEN.encode())
+
+    def test_sync_disables_only_older_enabled_versions(self):
+        requests = Requests(enabled=(1, 2, 3, 4))
+        result = run(requests, mode='sync')
+        self.assertEqual(result['versions_added'], 4)
+        self.assertEqual(result['versions_disabled'], 8)
+        self.assertEqual(requests.disabled, [
+            'https://secretmanager.googleapis.com/v1/' + name + '/versions/' + str(n) + ':disable'
+            for name in TARGETS for n in (1, 2)])
+        self.assertEqual(requests.assertion_filter, ['state:ENABLED'])
+        for method, url, _ in requests.calls:
+            if url.endswith(':addVersion'):
+                self.assertEqual(method, 'POST')
+
+    def test_disable_listing_is_paginated(self):
+        requests = Requests(enabled=(1, 2, 4, 5, 6), page_size=2)
+        result = run(requests, mode='sync')
+        self.assertEqual(result['versions_disabled'], 8)
+        self.assertEqual(sum(1 for m, _, _ in requests.calls if m == 'GET'), 12)
+
+    def test_inspect_never_lists_or_disables(self):
+        requests = Requests()
+        run(requests)
+        self.assertFalse(any(m == 'GET' or u.endswith(':disable') for m, u, _ in requests.calls))
+
+    def test_disable_failure_is_reported_after_all_versions_added(self):
+        requests = Requests(disable_failure=2)
+        with self.assertRaises(maintenance.Failure) as raised:
+            run(requests, mode='sync')
+        self.assertEqual(raised.exception.code, 'old_version_disable_failed')
+        self.assertEqual(raised.exception.versions_added, 4)
+        self.assertEqual(raised.exception.versions_disabled, 7)
+        self.assertFalse(raised.exception.outcome_unknown)
+        self.assertNotIn('failed', str(raised.exception).replace('old_version_disable_failed', ''))
+
+    def test_list_failure_is_reported_without_hiding_added_versions(self):
+        requests = Requests(list_failure=True)
+        with self.assertRaises(maintenance.Failure) as raised:
+            run(requests, mode='sync')
+        self.assertEqual(raised.exception.code, 'old_version_disable_failed')
+        self.assertEqual(raised.exception.versions_added, 4)
+        self.assertEqual(raised.exception.versions_disabled, 0)
+
+    def test_missing_list_or_disable_permission_fails_before_any_write(self):
+        for permission in ('secretmanager.versions.list', 'secretmanager.versions.disable'):
+            with self.subTest(permission=permission):
+                requests = Requests(missing=permission)
+                with self.assertRaises(maintenance.Failure) as raised:
+                    run(requests, mode='sync')
+                self.assertEqual(raised.exception.code, 'target_permission_missing')
+                self.assertEqual(requests.writes, 0)
 
     def test_bot_mismatch_prevents_all_cloud_requests(self):
         requests = Requests(bot_id=99999)
