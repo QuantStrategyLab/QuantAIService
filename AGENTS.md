@@ -4,12 +4,9 @@ Rules for AI assistants and maintainers in `QuantAIService`. Reusable PR governa
 
 ## What this repository is
 
-Project-scoped AI task runtime plus the Quant Monitor operations tooling. It
-runs model-backed tasks for other repositories; it places no orders and grants no
-trading authority.
-
-`ops/quant-monitor/` has its own `AGENTS.md`; read it before changing that
-subtree.
+Project-scoped AI task runtime. It runs model-backed tasks for other
+repositories; it places no orders and grants no trading authority. The V1 Quant
+Monitor (`ops/quant-monitor/`) was retired on 2026-12-11; do not restore it.
 
 ## Stack
 
@@ -19,8 +16,6 @@ Cloudflare Worker and VPS deployment scripts live alongside the Python package.
 ## Layout
 
 - `src/ai_service/`, `src/quant_ai_service/` — task runtime and contracts.
-- `ops/quant-monitor/` — monitoring service, deployment scripts and tests
-  (nested `AGENTS.md`).
 - `cloudflare/`, `deploy/` — Worker and VPS deployment assets.
 - `scripts/` — operational entry points.
 - `docs/` — documentation index at `docs/README.md`, including dated material

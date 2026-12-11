@@ -63,7 +63,7 @@ operator must inspect the current unit/drop-ins and running release, archive
 exact originals privately on the server, prove rollback compatibility on a copy
 of the DB, and install the reviewed `quant_ai_deploy.py` as the root-owned,
 non-writable `/usr/local/sbin/quant-ai-deploy`. Do not revive a historical monitor
-installer. This is the task service, not `ops/quant-monitor`.
+installer. This is the task service; the V1 monitor was retired on 2026-12-11.
 
 Restrict the dedicated key to
 `restrict,command="sudo -n /usr/local/sbin/quant-ai-deploy"` with no shell,
