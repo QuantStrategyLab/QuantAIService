@@ -1,9 +1,7 @@
 {
   "action_files": [
     ".github/workflows/ci.yml",
-    ".github/workflows/docs-check.yml",
-    ".github/workflows/engineering-governance.yml",
-    ".github/workflows/q04-shadow.yml"
+    ".github/workflows/docs-check.yml"
   ],
   "files": [
     "cloudflare/task-service/package-lock.json",
