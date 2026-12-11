@@ -1,7 +1,13 @@
 {
   "action_files": [
-    ".github/workflows/ai-unit-alert-tests.yml",
     ".github/workflows/ci.yml",
-    ".github/workflows/docs-check.yml"
+    ".github/workflows/docs-check.yml",
+    ".github/workflows/engineering-governance.yml",
+    ".github/workflows/q04-shadow.yml"
+  ],
+  "files": [
+    "cloudflare/task-service/package-lock.json",
+    "cloudflare/task-service/package.json",
+    "pyproject.toml"
   ]
 }
